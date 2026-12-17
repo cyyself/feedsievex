@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Feed Sieve X</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="popup-head">
+      <div class="brand">
+        <img src="../icons/icon.svg" alt="" width="30" height="30" />
+        <div>
+          <h1>Feed Sieve X</h1>
+          <p>Content blocker for X</p>
+        </div>
+      </div>
+      <label class="master" title="Turn all blocking on or off">
+        <span id="masterLabel">On</span>
+        <input type="checkbox" id="masterEnabled" class="switch" />
+      </label>
+    </header>
+
+    <main>
+      <section class="stats-card" aria-live="polite">
+        <div class="stats-main">
+          <strong id="blockedCount">–</strong>
+          <span id="blockedLabel">Checking this page…</span>
+        </div>
+        <p id="statsDetail" class="stats-detail">Looking for tweets on the active tab.</p>
+        <div id="statsChips" class="chips"></div>
+        <p id="statsNotice" class="notice" hidden></p>
+      </section>
+
+      <section class="panel">
+        <label class="reveal-row" for="revealToggle">
+          <span>
+            <strong>Reveal blocked tweets for now</strong>
+            <small>Only this page, until it is reloaded.</small>
+          </span>
+          <input type="checkbox" id="revealToggle" />
+        </label>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Rules</h2>
+          <span id="ruleCount" class="count-pill">0</span>
+        </div>
+        <div id="popupRules" class="popup-rules"></div>
+        <div id="popupRulesEmpty" class="empty" hidden>No rules. Open settings to add one.</div>
+      </section>
+    </main>
+
+    <footer class="popup-foot">
+      <button type="button" id="openOptions" class="btn primary">Rules &amp; settings</button>
+      <p class="source-line">
+        <a href="https://github.com/cyyself/feedsievex" target="_blank" rel="noopener noreferrer">https://github.com/cyyself/feedsievex</a>
+      </p>
+    </footer>
+
+    <script src="i18n.js"></script>
+    <script src="shared.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

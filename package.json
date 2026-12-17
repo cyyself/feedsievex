@@ -1,0 +1,14 @@
+{
+  "name": "feed-sieve-x",
+  "version": "0.6.4",
+  "private": true,
+  "description": "Rule-based content blocker for X / Twitter with optional on-device Apple Foundation Models classification",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/shared.test.js",
+    "test:e2e": "node test/e2e.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

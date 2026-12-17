@@ -1,0 +1,72 @@
+{
+  "manifest_version": 3,
+  "name": "Feed Sieve X",
+  "short_name": "Feed Sieve X",
+  "version": "0.6.4",
+  "description": "__MSG_extDescription__",
+  "minimum_chrome_version": "111",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm/g/6VqInb42v8iYquM/NPzF13kAEwgYDWapEyc0sfXlM9WRfI09HRrM9wHKjFn/gxKo0ifnh35OgEDgokvEDx8MfMKfV/eiqk0oETlZK33giqtF7MQ+YG2VNU4zcTZ4mAvyc/RUKWr1s2/FLkHs1QOK7gnvkE0KFh8pMWTSEuVOI5sszi3EadO38EJ3x0WDKwldyloXRB7BCsl6G5zwugPfNeGwv/fw+H6zdQyUXCUiaiqBsf4p58Ka88W+lEo+KGxwWQ9/s0sZX0YwGcUCFy4nGmC4REVbWFak8XDovuJQbRPBd59ATQiNoEUMLSbwN7HAXeddOrJMq8NJa9Z0OQIDAQAB",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "nativeMessaging"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*"
+      ],
+      "js": [
+        "src/interceptor.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*"
+      ],
+      "js": [
+        "src/i18n.js",
+        "src/shared.js",
+        "src/content.js"
+      ],
+      "css": [
+        "src/content.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "action": {
+    "default_popup": "src/popup.html",
+    "default_title": "Feed Sieve X",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_ui": {
+    "page": "src/options.html",
+    "open_in_tab": true
+  },
+  "homepage_url": "https://github.com/cyyself/feedsievex",
+  "default_locale": "en"
+}

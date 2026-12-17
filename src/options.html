@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Feed Sieve X — Rules &amp; Settings</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/icon.svg" alt="" width="40" height="40" />
+        <div>
+          <h1>Feed Sieve X</h1>
+          <p>Rule-based content blocking for X / Twitter · <a class="source-inline" href="https://github.com/cyyself/feedsievex" target="_blank" rel="noopener noreferrer">Open source</a></p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <label class="master-toggle" title="Turn all blocking on or off">
+          <span id="masterLabel">Blocking on</span>
+          <input type="checkbox" id="masterEnabled" class="switch" />
+        </label>
+        <label class="lang-picker" title="Language">
+          <select id="uiLanguage" aria-label="Language">
+            <option value="auto">Auto</option>
+            <option value="en">English</option>
+            <option value="zh">中文</option>
+          </select>
+        </label>
+        <button type="button" id="btnExport" class="btn subtle">Export rules</button>
+        <button type="button" id="btnImport" class="btn subtle">Import rules</button>
+        <input type="file" id="importFile" accept="application/json,.json" hidden />
+      </div>
+    </header>
+
+    <main>
+      <div id="toast" class="toast" role="status" hidden></div>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>Rules</h2>
+            <p class="muted">
+              Rules run from top to bottom; the first matching enabled rule decides how a tweet is blocked.
+              All conditions in a rule use the same AND / OR mode.
+            </p>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="btnAddRule" class="btn primary">+ New rule</button>
+            <button type="button" id="btnAddKeywordRule" class="btn">+ Keyword rule</button>
+            <button type="button" id="btnAddAiRule" class="btn">+ AI classifier</button>
+          </div>
+        </div>
+
+        <div class="rule-writer">
+          <div class="rule-writer-head">
+            <label for="ruleWriterInput"><strong>Describe what to block</strong></label>
+            <span class="hint">Apple FM writes the rule for you, on-device</span>
+          </div>
+          <textarea
+            id="ruleWriterInput"
+            rows="2"
+            maxlength="1200"
+            placeholder="e.g. Block replies that just summarize the post like an AI bot, or hide posts promoting crypto"
+          ></textarea>
+          <div class="rule-writer-actions">
+            <button type="button" id="btnWriteRule" class="btn primary">Write rule with AI</button>
+            <span id="ruleWriterStatus" class="muted small">Checking Apple FM bridge…</span>
+          </div>
+        </div>
+
+        <div class="rule-writer learn-box">
+          <div class="rule-writer-head">
+            <label><strong>Learn from blocked posts</strong></label>
+            <span class="hint" id="blockedCount">0 blocked</span>
+          </div>
+          <p class="muted small">
+            Click the block button on tweets you want to block. The selected rule-generation AI finds what they have in common, writes one or
+            more classifier rule options, tests each against your blocked posts and three neutral examples, and shows
+            passing options for you to choose from.
+          </p>
+          <label class="learn-prompt-label" for="learnPrompt">
+            <span class="muted small">Additional instructions (optional)</span>
+          </label>
+          <textarea
+            id="learnPrompt"
+            rows="2"
+            maxlength="400"
+            placeholder="e.g. Focus on crypto promotion or replies containing a specific phrase"
+          ></textarea>
+          <div class="rule-writer-actions">
+            <button type="button" id="btnLearnRule" class="btn primary">Find common pattern &amp; write rule</button>
+            <button type="button" id="btnClearBlocked" class="btn subtle small">Clear blocked</button>
+            <span id="learnStatus" class="muted small">No blocked posts yet.</span>
+          </div>
+          <div id="learnOptions" class="learn-options" hidden></div>
+          <div id="blockedList" class="blocked-list" aria-live="polite"></div>
+        </div>
+
+        <div id="rulesList" class="rules-list"></div>
+        <div id="rulesEmpty" class="empty" hidden>
+          No rules yet. Add one above to start blocking.
+        </div>
+
+        <div class="section-foot">
+          <button type="button" id="btnResetRules" class="btn subtle">Restore built-in rules</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>Follow checks</h2>
+            <p class="muted">
+              Rules that mention “You follow the author” need to know your follow status.
+              Feed Sieve X reads follow flags from X’s own GraphQL responses, and can make a paced
+              on-demand lookup for a tweet’s author when that information hasn’t arrived yet.
+            </p>
+          </div>
+        </div>
+
+        <label class="toggle-row">
+          <span>
+            <strong>Check unknown authors automatically</strong>
+            <small>
+              Off by default. When enabled, paced at most 20 lookups per minute, cached for 6 hours.
+              Uses your existing X session; no extra login or API key.
+            </small>
+          </span>
+          <input type="checkbox" id="followLookups" class="switch" />
+        </label>
+
+        <div class="field-row">
+          <span>
+            <strong>If follow status still can’t be determined</strong>
+            <small>
+              “Keep visible” avoids wrongly hiding tweets from people you follow. “Treat as not followed”
+              blocks candidates sooner, but can hide a followed author’s tweet until X’s data arrives.
+            </small>
+          </span>
+          <select id="unknownBehavior">
+            <option value="show">Keep the tweet visible (safer)</option>
+            <option value="block">Treat as not followed (blocks more)</option>
+          </select>
+        </div>
+
+        <div class="button-row">
+          <button type="button" id="btnClearRelations" class="btn subtle">Clear cached follow status</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>AI classifiers</h2>
+            <p class="muted">
+              Choose which AI runs online tweet classification and which writes or learns rules.
+              Apple Foundation Models runs on-device; an OpenAI-compatible API sends the relevant text and
+              instructions to the endpoint you configure.
+            </p>
+          </div>
+          <button type="button" id="btnRecheckBridge" class="btn subtle">Check again</button>
+        </div>
+
+        <div class="field-row">
+          <span>
+            <strong>Online tweet classification</strong>
+            <small>Used for classifier rules while browsing X.</small>
+          </span>
+          <select id="aiOnlineProvider">
+            <option value="apple-fm">Apple FM (on-device)</option>
+            <option value="openai">OpenAI API</option>
+            <option value="deepseek">DeepSeek API</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="claude">Claude API (Anthropic)</option>
+            <option value="openai-compatible">Custom OpenAI-compatible API</option>
+          </select>
+        </div>
+        <div class="field-row">
+          <span>
+            <strong>Rule writing &amp; learning</strong>
+            <small>Used by “Write rule with Apple FM” and “Learn from blocked posts”.</small>
+          </span>
+          <select id="aiRuleProvider">
+            <option value="apple-fm">Apple FM (on-device)</option>
+            <option value="openai">OpenAI API</option>
+            <option value="deepseek">DeepSeek API</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="claude">Claude API (Anthropic)</option>
+            <option value="openai-compatible">Custom OpenAI-compatible API</option>
+          </select>
+        </div>
+
+        <div id="apiProvidersConfig" class="provider-configs"></div>
+
+        <div id="bridgeStatus" class="status-box checking">Checking Apple FM bridge…</div>
+
+        <div class="install-hint">
+          <p>
+            <strong>1. Accept the Apple Foundation Models license once per Mac</strong> (type
+            <code>YES</code> at the prompt):
+          </p>
+          <pre class="code">sudo fm license</pre>
+          <p class="muted small">
+            Check the status with <code>fm license --status</code>. If <code>fm</code> is not available,
+            install Xcode Command Line Tools on macOS 26+.
+          </p>
+          <p><strong>2. Install the bridge once from the extension folder, then reload the extension:</strong></p>
+          <pre class="code">bash native/install.sh</pre>
+          <p class="muted small">
+            The bridge is a native messaging host built from <code>native/AppleFMHost.swift</code>. It only
+            classifies text on request and returns YES / NO; it has no network access.
+          </p>
+        </div>
+
+        <div class="button-row">
+          <button type="button" id="btnClearClassifierCache" class="btn subtle">Clear AI result cache</button>
+        </div>
+      </section>
+
+      <footer class="page-foot">
+        <span>Feed Sieve X is open source:</span>
+        <a href="https://github.com/cyyself/feedsievex" target="_blank" rel="noopener noreferrer">https://github.com/cyyself/feedsievex</a>
+      </footer>
+    </main>
+
+    <div id="editorBackdrop" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="editorTitle">
+        <header class="modal-head">
+          <h2 id="editorTitle">Edit rule</h2>
+          <button type="button" id="btnCloseEditor" class="icon-btn" aria-label="Close editor">×</button>
+        </header>
+
+        <div class="modal-body">
+          <div class="field-grid two">
+            <label class="field">
+              <span>Name</span>
+              <input type="text" id="ruleName" maxlength="80" placeholder="e.g. Mute crypto shills" />
+            </label>
+            <label class="field">
+              <span>Description <em>optional</em></span>
+              <input type="text" id="ruleDescription" maxlength="200" placeholder="A short note for yourself" />
+            </label>
+          </div>
+
+          <div class="field">
+            <span>Match</span>
+            <div class="radio-row">
+              <label><input type="radio" name="ruleMatch" value="all" /> all conditions (AND)</label>
+              <label><input type="radio" name="ruleMatch" value="any" /> any condition (OR)</label>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-head">
+              <span>Conditions</span>
+              <span class="hint">Only enabled rules block tweets; place specific rules first.</span>
+            </div>
+            <div id="conditionsList" class="conditions-list"></div>
+            <div class="button-row">
+              <button type="button" id="btnAddCondition" class="btn subtle small">+ Fact condition</button>
+              <button type="button" id="btnAddClassifierCondition" class="btn subtle small">+ AI classifier</button>
+            </div>
+          </div>
+
+          <div class="field-grid two">
+            <label class="field">
+              <span>Action</span>
+              <select id="ruleAction">
+                <option value="hide">Hide completely</option>
+                <option value="collapse">Collapse to a placeholder</option>
+              </select>
+            </label>
+            <label class="field" id="labelField">
+              <span>Placeholder text <em>optional</em></span>
+              <input
+                type="text"
+                id="ruleLabel"
+                maxlength="160"
+                placeholder="Auto-generated from the rule name"
+              />
+            </label>
+          </div>
+
+          <div id="editorErrors" class="errors" hidden></div>
+        </div>
+
+        <footer class="modal-foot">
+          <label class="inline-check"><input type="checkbox" id="ruleEnabled" /> Enabled</label>
+          <div class="modal-actions">
+            <button type="button" id="btnCancelEditor" class="btn subtle">Cancel</button>
+            <button type="button" id="btnSaveRule" class="btn primary">Save rule</button>
+          </div>
+        </footer>
+      </div>
+    </div>
+
+    <script src="i18n.js"></script>
+    <script src="shared.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>
