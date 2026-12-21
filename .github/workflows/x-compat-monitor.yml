@@ -1,0 +1,321 @@
+name: X Compatibility Monitor & Auto-Fix
+
+on:
+  schedule:
+    # Run hourly (at :17 to avoid top-of-hour runner congestion)
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'DeepSeek model for pi agent'
+        type: choice
+        default: deepseek-v4-pro
+        options:
+          - deepseek-v4-pro
+          - deepseek-flash
+      force_agent:
+        description: 'Run pi agent even if no drift or matching PR already exists (for testing)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: x-compat-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-and-fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run live X compatibility check
+        id: compat
+        run: |
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          echo "Detected Chrome: ${CHROME_BIN:-none}"
+          set +e
+          CHROME_PATH="$CHROME_BIN" node scripts/check-x-compat.mjs --json /tmp/x-compat-report.json | tee /tmp/x-compat-stdout.txt
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+
+          STATUS="network_error"
+          FINGERPRINT=""
+          if [ -f /tmp/x-compat-report.json ]; then
+            STATUS="$(node -e "const r = JSON.parse(require('fs').readFileSync('/tmp/x-compat-report.json','utf8')); console.log(r.status || 'network_error');")"
+            FINGERPRINT="$(node -e "const r = JSON.parse(require('fs').readFileSync('/tmp/x-compat-report.json','utf8')); console.log(r.fingerprint || '');")"
+          fi
+          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=${FINGERPRINT}" >> "$GITHUB_OUTPUT"
+
+          if [ "$EXIT_CODE" = "1" ] && [ "$STATUS" = "network_error" ]; then
+            echo "::warning::Transient network or bot-wall error during X check; skipping auto-fix."
+          fi
+
+      - name: Upload compatibility report artifact
+        if: steps.compat.outputs.status != 'ok'
+        uses: actions/upload-artifact@v4
+        with:
+          name: x-compat-report-${{ github.run_id }}
+          path: |
+            /tmp/x-compat-report.json
+            /tmp/x-compat-stdout.txt
+          retention-days: 14
+
+      - name: Decide whether to invoke pi agent
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_DEEPSEEK_KEY: ${{ secrets.DEEPSEEK_API_KEY != '' }}
+          DRIFT_STATUS: ${{ steps.compat.outputs.status }}
+          FINGERPRINT: ${{ steps.compat.outputs.fingerprint }}
+          FORCE_AGENT: ${{ inputs.force_agent || 'false' }}
+        run: |
+          if [ "$DRIFT_STATUS" != "drift" ] && [ "$FORCE_AGENT" != "true" ]; then
+            echo "run_agent=false" >> "$GITHUB_OUTPUT"
+            echo "reason=no_drift" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$HAS_DEEPSEEK_KEY" != "true" ]; then
+            echo "run_agent=false" >> "$GITHUB_OUTPUT"
+            echo "reason=missing_api_key" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Avoid burning API tokens hourly if an open PR already covers this exact drift fingerprint.
+          if [ -n "$FINGERPRINT" ] && [ "$FORCE_AGENT" != "true" ]; then
+            EXISTING_BODY="$(gh pr list --head auto/x-compat-fix --state open --json body --jq '.[0].body // ""' || true)"
+            if echo "$EXISTING_BODY" | grep -Fq "x-compat-fingerprint: ${FINGERPRINT}"; then
+              echo "Open PR already exists for drift fingerprint ${FINGERPRINT}; skipping agent run."
+              echo "run_agent=false" >> "$GITHUB_OUTPUT"
+              echo "reason=pr_exists" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "run_agent=true" >> "$GITHUB_OUTPUT"
+          echo "reason=drift_detected" >> "$GITHUB_OUTPUT"
+
+      - name: Report missing DEEPSEEK_API_KEY on drift
+        if: steps.gate.outputs.reason == 'missing_api_key'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FINGERPRINT: ${{ steps.compat.outputs.fingerprint }}
+        run: |
+          ISSUE_TITLE="[X Compat] Automated check detected X changes"
+          EXISTING_ISSUE="$(gh issue list --state open --search "\"${ISSUE_TITLE}\" in:title" --json number,body --jq '.[0] // empty')"
+          ISSUE_NUM="$(echo "$EXISTING_ISSUE" | node -e "const d=require('fs').readFileSync(0,'utf8').trim(); console.log(d ? JSON.parse(d).number : '');")"
+          node - <<'JS'
+          const fs = require('fs');
+          const out = fs.existsSync('/tmp/x-compat-stdout.txt') ? fs.readFileSync('/tmp/x-compat-stdout.txt', 'utf8').trim() : '';
+          const body = [
+            'Hourly X compatibility check detected drift, but `DEEPSEEK_API_KEY` is not configured in repository secrets so the `pi` auto-fix agent did not run.',
+            '',
+            'To enable automatic fixes:',
+            '1. Add `DEEPSEEK_API_KEY` under **Settings → Secrets and variables → Actions**.',
+            '2. Enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.',
+            '',
+            '### Report summary',
+            '```text',
+            out,
+            '```',
+            '',
+            `<!-- x-compat-fingerprint: ${process.env.FINGERPRINT || ''} -->`
+          ].join('\n');
+          fs.writeFileSync('/tmp/missing-key-issue.md', body + '\n', 'utf8');
+          JS
+          if [ -n "$ISSUE_NUM" ]; then
+            gh issue edit "$ISSUE_NUM" --body-file /tmp/missing-key-issue.md
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file /tmp/missing-key-issue.md
+          fi
+
+      - name: Install pi coding agent
+        if: steps.gate.outputs.run_agent == 'true'
+        run: npm install -g @earendil-works/pi-coding-agent
+
+      - name: Run pi agent with DeepSeek to fix X compatibility drift
+        if: steps.gate.outputs.run_agent == 'true'
+        id: agent
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          PI_MODEL: ${{ inputs.model || vars.DEEPSEEK_MODEL || 'deepseek-v4-pro' }}
+        run: |
+          git checkout -B auto/x-compat-fix
+          cat <<'EOF' > /tmp/pi-fix-prompt.txt
+          An hourly live X (x.com) compatibility monitor detected changes in X's web client.
+
+          1. Read `/tmp/x-compat-report.json` in full to inspect every drift finding, live bundle details, and DOM samples.
+          2. Inspect the relevant repository files (`src/dom-adapter.js`, `src/interceptor.js`, `src/content.js`, `src/content.css`, `scripts/check-x-compat.mjs`, `test/shared.test.js`, `test/e2e.mjs`).
+          3. If more live context is needed, fetch and inspect the live `x.com` / `abs.twimg.com/x-web/` JS assets using read-only curl/node commands.
+          4. Update the code cleanly to restore compatibility with the latest X update while preserving backward compatibility with classic rweb and existing x-web fallback chains.
+          5. Keep changes minimal, targeted, and well-tested:
+             - Add/update unit tests in `test/shared.test.js` for any new DOM or GraphQL patterns.
+             - Do NOT modify `.github/workflows/`, `LICENSE`, or unrelated files.
+             - Do NOT include real user tweet content in tests or commits (use synthetic fixtures).
+          6. Run `node --test test/shared.test.js` and `node scripts/check-x-compat.mjs` to verify everything passes with exit code 0.
+          7. End with a concise markdown summary of the root cause and fix.
+          EOF
+
+          set +e
+          pi -p \
+            --no-session \
+            --no-extensions \
+            --no-mcp \
+            --no-skills \
+            --provider deepseek \
+            --model "$PI_MODEL" \
+            --tools read,bash,edit,write \
+            "$(cat /tmp/pi-fix-prompt.txt)" | tee /tmp/pi-agent-output.txt
+          AGENT_EXIT=${PIPESTATUS[0]}
+          set -e
+          echo "exit_code=${AGENT_EXIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify agent changes deterministically
+        if: steps.gate.outputs.run_agent == 'true'
+        id: verify
+        run: |
+          # Security guardrail: never allow automated edits to workflow files.
+          if git status --porcelain | grep -qE '^.. \.github/workflows/'; then
+            echo "::error::Agent modified .github/workflows/; reverting workflow changes."
+            git checkout -- .github/workflows/
+          fi
+
+          CHANGED_FILES="$(git status --porcelain | wc -l | tr -d ' ')"
+          echo "changed_files=${CHANGED_FILES}" >> "$GITHUB_OUTPUT"
+          if [ "$CHANGED_FILES" = "0" ]; then
+            echo "verified=false" >> "$GITHUB_OUTPUT"
+            echo "reason=no_changes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          set +e
+          SYNTAX_OK=0
+          for f in src/*.js scripts/*.mjs test/*.js test/*.mjs; do
+            node --check "$f" || SYNTAX_OK=1
+          done
+
+          node --test test/shared.test.js | tee /tmp/unit-after.txt
+          UNIT_OK=${PIPESTATUS[0]}
+
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          CHROME_PATH="$CHROME_BIN" node scripts/check-x-compat.mjs --json /tmp/x-compat-after.json | tee /tmp/x-compat-after.txt
+          COMPAT_AFTER=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$SYNTAX_OK" = "0" ] && [ "$UNIT_OK" = "0" ] && [ "$COMPAT_AFTER" = "0" ]; then
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+            echo "reason=passed" >> "$GITHUB_OUTPUT"
+          else
+            echo "verified=false" >> "$GITHUB_OUTPUT"
+            echo "reason=verification_failed_syntax_${SYNTAX_OK}_unit_${UNIT_OK}_compat_${COMPAT_AFTER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update auto-fix Pull Request
+        if: steps.gate.outputs.run_agent == 'true' && steps.verify.outputs.verified == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FINGERPRINT: ${{ steps.compat.outputs.fingerprint }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+          PI_MODEL: ${{ inputs.model || vars.DEEPSEEK_MODEL || 'deepseek-v4-pro' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          COMMIT_MSG="Fix X compatibility drift${FINGERPRINT:+ (${FINGERPRINT})}"
+          git commit -m "$COMMIT_MSG"
+          git push --force origin auto/x-compat-fix
+
+          PR_TITLE="Fix X compatibility update${FINGERPRINT:+ (${FINGERPRINT})}"
+          node - <<'JS'
+          const fs = require('fs');
+          const readTail = (p, lines) => {
+            if (!fs.existsSync(p)) return '';
+            return fs.readFileSync(p, 'utf8').trim().split('\n').slice(-lines).join('\n');
+          };
+          const body = [
+            `Automated fix generated by \`pi\` (\`${process.env.PI_MODEL}\`) after hourly X compatibility monitoring detected changes on x.com.`,
+            '',
+            '### Before (detected drift)',
+            '```text',
+            readTail('/tmp/x-compat-stdout.txt', 80),
+            '```',
+            '',
+            '### After (verified)',
+            '```text',
+            readTail('/tmp/x-compat-after.txt', 80),
+            '```',
+            '',
+            '### Agent summary',
+            readTail('/tmp/pi-agent-output.txt', 60),
+            '',
+            `<!-- x-compat-fingerprint: ${process.env.FINGERPRINT || ''} -->`
+          ].join('\n');
+          fs.writeFileSync('/tmp/pr-body.md', body + '\n', 'utf8');
+          JS
+
+          EXISTING_PR="$(gh pr list --head auto/x-compat-fix --state open --json number --jq '.[0].number // ""')"
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "$PR_TITLE" --body-file /tmp/pr-body.md
+          else
+            gh pr create --base "$BASE_BRANCH" --head auto/x-compat-fix --title "$PR_TITLE" --body-file /tmp/pr-body.md
+          fi
+
+      - name: Open or update issue when auto-fix did not pass verification
+        if: steps.gate.outputs.run_agent == 'true' && steps.verify.outputs.verified != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FINGERPRINT: ${{ steps.compat.outputs.fingerprint }}
+          REASON: ${{ steps.verify.outputs.reason }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ISSUE_TITLE="[X Compat] Automated fix needs review"
+          EXISTING_ISSUE="$(gh issue list --state open --search "\"${ISSUE_TITLE}\" in:title" --json number --jq '.[0].number // ""')"
+          node - <<'JS'
+          const fs = require('fs');
+          const readTail = (p, lines) => {
+            if (!fs.existsSync(p)) return '';
+            return fs.readFileSync(p, 'utf8').trim().split('\n').slice(-lines).join('\n');
+          };
+          const body = [
+            `Hourly X compatibility check detected drift (\`${process.env.FINGERPRINT || 'none'}\`), and \`pi\` attempted an automated fix, but post-fix verification did not pass (\`${process.env.REASON}\`).`,
+            '',
+            '### Monitor output',
+            '```text',
+            readTail('/tmp/x-compat-stdout.txt', 80),
+            '```',
+            '',
+            '### Agent tail',
+            '```text',
+            readTail('/tmp/pi-agent-output.txt', 50),
+            '```',
+            '',
+            `Run URL: ${process.env.RUN_URL}`,
+            '',
+            `<!-- x-compat-fingerprint: ${process.env.FINGERPRINT || ''} -->`
+          ].join('\n');
+          fs.writeFileSync('/tmp/issue-body.md', body + '\n', 'utf8');
+          JS
+
+          if [ -n "$EXISTING_ISSUE" ]; then
+            gh issue comment "$EXISTING_ISSUE" --body-file /tmp/issue-body.md
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file /tmp/issue-body.md
+          fi

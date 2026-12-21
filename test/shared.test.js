@@ -853,3 +853,100 @@ test('descriptions, placeholders, language options, cache keys and templates beh
     assert.ok(S.validateRule(t).length === 0 || id === 'blank', 'template validates: ' + id);
   }
 });
+
+test('toolbar badge state formats blocked and pending counts cleanly', () => {
+  assert.equal(S.formatBadgeText(0, 0), '0/0');
+  assert.equal(S.formatBadgeText(3, 0), '3/0');
+  assert.equal(S.formatBadgeText(3, 2), '3/2');
+  assert.equal(S.formatBadgeText(12, 4), '12/4');
+  assert.equal(S.formatBadgeText(0, 12), '0/12');
+  assert.equal(S.formatBadgeText(120, 0), '99+');
+  assert.equal(S.formatBadgeText(120, 3), '9+/3');
+  assert.equal(S.formatBadgeText(3, 120), '3/9+');
+  assert.equal(S.formatBadgeText(12, 15), '12/…');
+
+  const off = S.formatBadgeState({ enabled: false, blocked: 5, pending: 2 });
+  assert.equal(off.text, 'OFF');
+  assert.match(off.title, /Off/);
+
+  const idle = S.formatBadgeState({ enabled: true, blocked: 0, pending: 0 });
+  assert.equal(idle.text, '0/0');
+  assert.equal(idle.color, '#64748b');
+
+  const blockedOnly = S.formatBadgeState({ enabled: true, blocked: 4, pending: 0 });
+  assert.equal(blockedOnly.text, '4/0');
+  assert.equal(blockedOnly.color, '#1d9bf0');
+  assert.match(blockedOnly.title, /4 blocked, 0 pending/);
+
+  const pendingActive = S.formatBadgeState({ enabled: true, blocked: 2, pending: 3 });
+  assert.equal(pendingActive.text, '2/3');
+  assert.equal(pendingActive.color, '#d97706');
+  assert.match(pendingActive.title, /2 blocked, 3 pending/);
+
+  const revealed = S.formatBadgeState({ enabled: true, blocked: 2, pending: 0, revealAll: true });
+  assert.match(revealed.title, /Reveal mode on/);
+});
+
+test('DOM adapter URL parsers and GraphQL fallback enrichment behave safely', () => {
+  const D = require('../src/dom-adapter.js');
+
+  assert.deepEqual(D.parseStatusHref('/Jack/status/20'), {
+    canonical: true,
+    handle: 'jack',
+    tweetId: '20',
+    href: '/Jack/status/20'
+  });
+  assert.deepEqual(D.parseStatusHref('/user_1/status/12345/photo/1?s=20'), {
+    canonical: false,
+    handle: 'user_1',
+    tweetId: '12345',
+    href: '/user_1/status/12345/photo/1'
+  });
+  assert.equal(D.parseStatusHref('/i/status/999').handle, '');
+  assert.equal(D.parseStatusHref('/i/status/999').tweetId, '999');
+  assert.equal(D.parseProfileHref('/lexfridman'), 'lexfridman');
+  assert.equal(D.parseProfileHref('/explore'), '');
+  assert.equal(D.parseProfileHref('/home'), '');
+
+  // Minimal stub article with only a status permalink in parent data-href:
+  // GraphQL fallback should recover text, author, quotedText, reply, promoted, media.
+  const stubArticle = {
+    nodeType: 1,
+    tagName: 'ARTICLE',
+    parentElement: {
+      getAttribute: (name) => (name === 'data-href' ? '/fallback_user/status/777888' : null)
+    },
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  const facts = D.extractFacts(stubArticle, S, {
+    text: 'Recovered text from GraphQL',
+    quotedText: 'Quoted fallback',
+    replyToId: '111222',
+    authorHandle: 'fallback_user',
+    authorVerified: true,
+    isPromoted: true,
+    hasMedia: true
+  });
+  assert.equal(facts.tweetId, '777888');
+  assert.equal(facts.text, 'Recovered text from GraphQL');
+  assert.equal(facts.quotedText, 'Quoted fallback');
+  assert.equal(facts.authorHandle, 'fallback_user');
+  assert.equal(facts.authorVerified, true);
+  assert.equal(facts.isReply, true);
+  assert.equal(facts.isQuote, true);
+  assert.equal(facts.isPromoted, true);
+  assert.equal(facts.hasMedia, true);
+
+  // Media-only tweet whose GraphQL full_text is only a t.co URL must NOT pollute text.
+  const mediaOnlyFacts = D.extractFacts(stubArticle, S, {
+    text: 'https://t.co/abc123XYZ',
+    hasMedia: true
+  });
+  assert.equal(mediaOnlyFacts.text, '');
+  assert.equal(mediaOnlyFacts.hasMedia, true);
+});
+

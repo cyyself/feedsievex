@@ -1,15 +1,18 @@
 /*
  * Feed Sieve X — page-world interceptor (MAIN world, document_start).
  *
- * Two jobs:
- *   1. Passive: read the GraphQL responses X already receives, pulling out
- *      each user's `relationship_perspectives.following` (or legacy
- *      `following`). No extra requests are made for this.
+ * Supports both X's classic responsive-web (rweb) client and its rewritten
+ * x-web (React + Relay) client:
+ *   1. Passive: read GraphQL responses X already receives (both `/i/api/graphql`
+ *      and `api.x.com/graphql`), pulling out user follow relationships, tweet
+ *      metadata (text, reply parent ID, quote, author, media/link/promoted flags)
+ *      and logged-in viewer handle. No extra requests are made for this.
  *   2. Active: when the content script asks about an author whose follow
  *      status is still unknown, perform a paced `UserByScreenName` GraphQL
- *      request using the signed-in X session. Query IDs and feature payloads
- *      are learned from X's own traffic (with bundle scanning and a static
- *      fallback as recovery).
+ *      request using the signed-in X session. Supports both x-web Relay
+ *      persisted queries (`screenName`) and legacy rweb queries (`screen_name`).
+ *      Query IDs and parameters are learned from X's live traffic with bundle
+ *      scanning and static fallbacks as recovery.
  *
  * The page is never slowed down or broken by interception failures: every
  * hook catches and ignores its own errors.
@@ -19,15 +22,25 @@
 
   const APP = 'feed-sieve';
   const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
-  const GRAPHQL_RE = /\/i\/api\/(?:\d+(?:\.\d+)?\/)?graphql\/([^/?#]+)\/([A-Za-z0-9_]+)/;
-  const FRIENDSHIP_RE = /\/i\/api\/1\.1\/friendships\/(create|destroy)\.json/;
+  const X_API_HOSTS = new Set(['x.com', 'twitter.com', 'api.x.com', 'api.twitter.com', 'mobile.x.com', 'mobile.twitter.com']);
+  const GRAPHQL_RE = /\/(?:i\/api\/(?:\d+(?:\.\d+)?\/)?)?graphql\/([^/?#]+)\/([A-Za-z0-9_]+)/;
+  const FRIENDSHIP_RE = /\/(?:i\/api\/)?1\.1\/friendships\/(create|destroy)\.json/;
   const FOLLOW_OP_RE = /^(?:Follow|Unfollow|FollowUser|UnfollowUser|CreateFriendship|DestroyFriendship)$/i;
   const UNFOLLOW_OP_RE = /^(?:Unfollow|UnfollowUser|DestroyFriendship)$/i;
 
   const BEARER_FALLBACK =
     'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
 
-  // Current legacy fallback (twitter-openapi placeholder, 2026-11-27).
+  // Live x-web Relay persisted query fallback (2026-12-21).
+  const XWEB_QUERY_ID = 'GKel4CWaF_QgTXfO5guBEA';
+  const XWEB_FALLBACK_VARIABLES = {
+    screenName: '',
+    withIdentity: false,
+    __relay_internal__pv__xclientsfeaturesappviewercansendmoneyrelayprovider: false,
+    __relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider: true
+  };
+
+  // Classic rweb fallback.
   const LEGACY_QUERY_ID = 'AMIBMjtxEEATh4z8V9GtRg';
   const FALLBACK_FEATURES = {
     hidden_profile_subscriptions_enabled: true,
@@ -76,10 +89,12 @@
 
   /** handle (lowercase) -> { following, followedBy } */
   const relationsBuffer = new Map();
-  /** tweet id -> { text, replyToId } (passive, for parent/thread context) */
+  /** tweet id -> { text, replyToId, quotedText?, authorHandle?, ... } */
   const tweetsBuffer = new Map();
   /** rest_id -> handle */
   const idToHandle = new Map();
+  /** Logged-in viewer handle when observed in viewer GraphQL responses */
+  let viewerHandle = '';
 
   function rememberId(restId, handle) {
     if (!restId || !handle) return;
@@ -90,37 +105,63 @@
     idToHandle.set(restId, handle);
   }
 
+  function unwrapUserObject(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (value.__typename === 'UserWithVisibilityResults' && value.user && typeof value.user === 'object') {
+      return value.user;
+    }
+    if (value.user && typeof value.user === 'object' && !value.core && !value.legacy && !value.screen_name) {
+      return value.user;
+    }
+    return value;
+  }
+
+  function extractUserScreenName(user) {
+    if (!user || typeof user !== 'object') return '';
+    const core = user.core && typeof user.core === 'object' ? user.core : null;
+    const legacy = user.legacy && typeof user.legacy === 'object' ? user.legacy : null;
+    const raw =
+      (core && typeof core.screen_name === 'string' && core.screen_name) ||
+      (legacy && typeof legacy.screen_name === 'string' && legacy.screen_name) ||
+      (typeof user.screen_name === 'string' ? user.screen_name : '');
+    return raw && HANDLE_RE.test(raw) ? raw.toLowerCase() : '';
+  }
+
+  function extractUserVerified(user) {
+    if (!user || typeof user !== 'object') return false;
+    if (user.is_blue_verified === true) return true;
+    const legacy = user.legacy && typeof user.legacy === 'object' ? user.legacy : null;
+    if (legacy && (legacy.verified === true || legacy.is_blue_verified === true)) return true;
+    const ver = user.verification && typeof user.verification === 'object' ? user.verification : null;
+    if (ver && (ver.verified === true || ver.is_blue_verified === true || !!ver.verified_type)) return true;
+    return false;
+  }
+
   /**
    * Extracts { handle, following, followedBy } from a user-looking object.
    * Returns null when the object does not carry a definitive follow flag.
    */
   function relationFromUserObject(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-    let target = value;
-    if (value.__typename === 'UserWithVisibilityResults' && value.user && typeof value.user === 'object') {
-      target = value.user;
-    }
-    const core = target.core && typeof target.core === 'object' ? target.core : null;
-    const legacy = target.legacy && typeof target.legacy === 'object' ? target.legacy : null;
-    const screenName =
-      (core && typeof core.screen_name === 'string' && core.screen_name) ||
-      (legacy && typeof legacy.screen_name === 'string' && legacy.screen_name) ||
-      (typeof target.screen_name === 'string' ? target.screen_name : '');
-    if (!screenName || !HANDLE_RE.test(screenName)) return null;
+    const target = unwrapUserObject(value);
+    if (!target) return null;
+    const handle = extractUserScreenName(target);
+    if (!handle) return null;
 
+    const legacy = target.legacy && typeof target.legacy === 'object' ? target.legacy : null;
     const rp = target.relationship_perspectives;
     let following;
     if (rp && typeof rp.following === 'boolean') following = rp.following;
+    else if (typeof target.is_following === 'boolean') following = target.is_following;
     else if (legacy && typeof legacy.following === 'boolean') following = legacy.following;
     else if (typeof target.following === 'boolean') following = target.following;
     if (typeof following !== 'boolean') return null;
 
     let followedBy;
     if (rp && typeof rp.followed_by === 'boolean') followedBy = rp.followed_by;
+    else if (typeof target.is_followed_by === 'boolean') followedBy = target.is_followed_by;
     else if (legacy && typeof legacy.followed_by === 'boolean') followedBy = legacy.followed_by;
 
     const restId = target.rest_id || (legacy && legacy.id_str) || '';
-    const handle = screenName.toLowerCase();
     if (restId) rememberId(String(restId), handle);
     return { handle, following, followedBy };
   }
@@ -155,30 +196,118 @@
     return out;
   }
 
-  function tweetFromObject(node) {
+  function unwrapTweetNode(node) {
     if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
-    const legacy = node.legacy && typeof node.legacy === 'object' ? node.legacy : null;
-    if (!legacy) return null;
-    const restId = node.rest_id;
-    if (typeof restId !== 'string' && typeof restId !== 'number') return null;
-    let text = '';
-    const note =
-      node.note_tweet &&
-      node.note_tweet.note_tweet_results &&
-      node.note_tweet.note_tweet_results.result &&
-      node.note_tweet.note_tweet_results.result.text;
-    if (typeof note === 'string' && note) text = note;
-    else if (typeof legacy.full_text === 'string') text = legacy.full_text;
-    if (!text) return null;
-    const replyRaw = legacy.in_reply_to_status_id_str || legacy.in_reply_to_status_id || '';
-    return {
-      id: String(restId),
-      text: text.slice(0, 4000),
-      replyToId: replyRaw ? String(replyRaw) : ''
-    };
+    if (node.__typename === 'TweetWithVisibilityResults' && node.tweet && typeof node.tweet === 'object') {
+      return node.tweet;
+    }
+    if (node.tweet && typeof node.tweet === 'object' && !node.rest_id && !node.legacy) {
+      return node.tweet;
+    }
+    return node;
   }
 
-  /** Collects tweet id, text and parent id from GraphQL timeline/conversation responses. */
+  function extractTweetTextOnly(node) {
+    const t = unwrapTweetNode(node);
+    if (!t) return '';
+    const note =
+      t.note_tweet &&
+      t.note_tweet.note_tweet_results &&
+      t.note_tweet.note_tweet_results.result &&
+      t.note_tweet.note_tweet_results.result.text;
+    if (typeof note === 'string' && note) return note;
+    const legacy = t.legacy && typeof t.legacy === 'object' ? t.legacy : null;
+    if (legacy && typeof legacy.full_text === 'string' && legacy.full_text) return legacy.full_text;
+    if (typeof t.full_text === 'string' && t.full_text) return t.full_text;
+    if ((t.__typename === 'Tweet' || t.core || legacy) && typeof t.text === 'string' && t.text) return t.text;
+    return '';
+  }
+
+  function tweetFromObject(rawNode) {
+    const node = unwrapTweetNode(rawNode);
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
+    const restId = node.rest_id;
+    if (typeof restId !== 'string' && typeof restId !== 'number') return null;
+    const idStr = String(restId);
+    if (!/^\d+$/.test(idStr)) return null;
+
+    const legacy = node.legacy && typeof node.legacy === 'object' ? node.legacy : null;
+    const isTweetShape =
+      node.__typename === 'Tweet' ||
+      !!(legacy && (typeof legacy.full_text === 'string' || legacy.in_reply_to_status_id_str || legacy.entities)) ||
+      !!node.note_tweet ||
+      !!node.reply_to_results ||
+      !!node.quoted_tweet_results ||
+      !!(node.core && node.core.user_results);
+    if (!isTweetShape) return null;
+
+    const text = extractTweetTextOnly(node);
+
+    // Reply parent ID: legacy (`legacy.in_reply_to_status_id_str`) + x-web (`reply_to_results`)
+    const replyRaw =
+      (legacy && (legacy.in_reply_to_status_id_str || legacy.in_reply_to_status_id)) ||
+      (node.reply_to_results &&
+        (node.reply_to_results.rest_id ||
+          (node.reply_to_results.result &&
+            (node.reply_to_results.result.rest_id ||
+              (node.reply_to_results.result.tweet && node.reply_to_results.result.tweet.rest_id))))) ||
+      '';
+    const replyToId = replyRaw && /^\d+$/.test(String(replyRaw)) ? String(replyRaw) : '';
+
+    // Quoted tweet: x-web (`quoted_tweet_results`) + legacy (`quoted_status_result`)
+    const quotedRes =
+      (node.quoted_tweet_results && node.quoted_tweet_results.result) ||
+      (node.quoted_status_result && node.quoted_status_result.result) ||
+      null;
+    const quotedText = quotedRes ? extractTweetTextOnly(quotedRes).slice(0, 2000) : '';
+    const isQuote = !!(
+      quotedRes ||
+      quotedText ||
+      (legacy && (legacy.is_quote_status === true || legacy.quoted_status_id_str || legacy.quoted_status_permalink))
+    );
+
+    // Author handle & verification
+    const userResult = node.core && node.core.user_results && node.core.user_results.result;
+    const authorObj = unwrapUserObject(userResult);
+    const authorHandle = extractUserScreenName(authorObj);
+    const authorVerified = extractUserVerified(authorObj);
+
+    const isRepost = !!(legacy && legacy.retweeted_status_results && legacy.retweeted_status_results.result);
+    const isPromoted = !!(node.is_paid_promotion === true || node.promotedMetadata || node.promoted_metadata);
+
+    const entities = (legacy && legacy.entities) || null;
+    const extEntities = (legacy && legacy.extended_entities) || null;
+    const hasMedia = !!(
+      (Array.isArray(node.media_entities2) && node.media_entities2.length > 0) ||
+      (Array.isArray(node.media_entities_results) && node.media_entities_results.length > 0) ||
+      (extEntities && Array.isArray(extEntities.media) && extEntities.media.length > 0) ||
+      (entities && Array.isArray(entities.media) && entities.media.length > 0)
+    );
+    const hasLink = !!(
+      (entities && Array.isArray(entities.urls) && entities.urls.length > 0) ||
+      (Array.isArray(node.url_entities) && node.url_entities.length > 0) ||
+      (node.card && typeof node.card === 'object')
+    );
+
+    if (!text && !replyToId && !quotedText && !authorHandle && !hasMedia && !isPromoted) return null;
+
+    const record = {
+      id: idStr,
+      text: text.slice(0, 4000),
+      replyToId
+    };
+    if (quotedText) record.quotedText = quotedText;
+    if (authorHandle) record.authorHandle = authorHandle;
+    if (authorVerified) record.authorVerified = true;
+    if (isRepost) record.isRepost = true;
+    if (isQuote) record.isQuote = true;
+    if (isPromoted) record.isPromoted = true;
+    if (hasMedia) record.hasMedia = true;
+    if (hasLink) record.hasLink = true;
+    return record;
+  }
+
+  /** Collects tweet id, text, parent id and fallback metadata from GraphQL responses. */
   function harvestTweetsObject(root) {
     const out = Object.create(null);
     if (!root || typeof root !== 'object') return out;
@@ -195,7 +324,14 @@
         continue;
       }
       const tweet = tweetFromObject(node);
-      if (tweet) out[tweet.id] = { text: tweet.text, replyToId: tweet.replyToId };
+      if (tweet) {
+        const prev = out[tweet.id];
+        if (!prev || (tweet.text && !prev.text) || (tweet.replyToId && !prev.replyToId)) {
+          const merged = Object.assign({}, prev || {}, tweet);
+          delete merged.id;
+          out[tweet.id] = merged;
+        }
+      }
       const keys = Object.keys(node);
       for (let i = 0; i < keys.length; i += 1) {
         const child = node[keys[i]];
@@ -205,18 +341,58 @@
     return out;
   }
 
+  function harvestViewerHandle(root) {
+    if (!root || typeof root !== 'object') return '';
+    const data = root.data && typeof root.data === 'object' ? root.data : root;
+    const candidates = [
+      data.viewer && data.viewer.user_results && data.viewer.user_results.result,
+      data.viewer_v2 && data.viewer_v2.user_results && data.viewer_v2.user_results.result,
+      data.viewer && data.viewer.user,
+      data.authenticated_user
+    ];
+    for (const c of candidates) {
+      const u = unwrapUserObject(c);
+      const h = extractUserScreenName(u);
+      if (h) return h;
+    }
+    return '';
+  }
+
+  function rememberViewer(handle) {
+    if (!handle || !HANDLE_RE.test(handle)) return;
+    const normalized = handle.toLowerCase();
+    if (normalized === viewerHandle) return;
+    viewerHandle = normalized;
+    post({ type: 'viewer', handle: normalized });
+  }
+
   function rememberTweets(tweets) {
     const fresh = Object.create(null);
     let count = 0;
     for (const id of Object.keys(tweets || {})) {
       const tweet = tweets[id];
       if (!tweet || typeof tweet.text !== 'string') continue;
-      const value = {
-        text: tweet.text.slice(0, 4000),
-        replyToId: tweet.replyToId ? String(tweet.replyToId) : ''
-      };
       const prev = tweetsBuffer.get(id);
-      const changed = !prev || prev.text !== value.text || prev.replyToId !== value.replyToId;
+      const value = {
+        text: (tweet.text || (prev && prev.text) || '').slice(0, 4000),
+        replyToId: tweet.replyToId ? String(tweet.replyToId) : (prev && prev.replyToId) || ''
+      };
+      if (tweet.quotedText || (prev && prev.quotedText)) value.quotedText = (tweet.quotedText || prev.quotedText).slice(0, 2000);
+      if (tweet.authorHandle || (prev && prev.authorHandle)) value.authorHandle = tweet.authorHandle || prev.authorHandle;
+      if (tweet.authorVerified || (prev && prev.authorVerified)) value.authorVerified = true;
+      if (tweet.isRepost || (prev && prev.isRepost)) value.isRepost = true;
+      if (tweet.isQuote || (prev && prev.isQuote)) value.isQuote = true;
+      if (tweet.isPromoted || (prev && prev.isPromoted)) value.isPromoted = true;
+      if (tweet.hasMedia || (prev && prev.hasMedia)) value.hasMedia = true;
+      if (tweet.hasLink || (prev && prev.hasLink)) value.hasLink = true;
+
+      const changed =
+        !prev ||
+        prev.text !== value.text ||
+        prev.replyToId !== value.replyToId ||
+        prev.quotedText !== value.quotedText ||
+        prev.authorHandle !== value.authorHandle ||
+        !!prev.isPromoted !== !!value.isPromoted;
       if (!tweetsBuffer.has(id) && tweetsBuffer.size >= MAX_BUFFERED_TWEETS) {
         const oldest = tweetsBuffer.keys().next().value;
         if (oldest !== undefined) tweetsBuffer.delete(oldest);
@@ -261,14 +437,28 @@
     rememberRelations(users);
     const tweets = harvestTweetsObject(data);
     rememberTweets(tweets);
+    const viewer = harvestViewerHandle(data);
+    if (viewer) rememberViewer(viewer);
     return users;
   }
 
   function publishText(text) {
     if (typeof text !== 'string' || text.length > MAX_JSON_BYTES) return;
-    // Cheap pre-filter: responses without either of these strings cannot carry
-    // a follow flag, so don't JSON.parse the whole payload for them.
-    if (!text.includes('relationship_perspectives') && !text.includes('"following"') && !text.includes('"full_text"') && !text.includes('"tweet_results"')) return;
+    // Cheap pre-filter: skip JSON.parse for telemetry/config responses that
+    // cannot carry user relationships, tweets, or viewer identity.
+    if (
+      !text.includes('relationship_perspectives') &&
+      !text.includes('"following"') &&
+      !text.includes('"is_following"') &&
+      !text.includes('"full_text"') &&
+      !text.includes('"tweet_results"') &&
+      !text.includes('"reply_to_results"') &&
+      !text.includes('"quoted_tweet_results"') &&
+      !text.includes('"viewer"') &&
+      !text.includes('"viewer_v2"')
+    ) {
+      return;
+    }
     let data;
     try {
       data = JSON.parse(text);
@@ -315,6 +505,12 @@
     }
   }
 
+  function isXApiUrl(urlObj) {
+    if (!urlObj) return false;
+    if (urlObj.origin === origin) return true;
+    return X_API_HOSTS.has(urlObj.hostname.toLowerCase());
+  }
+
   function paramsFromBody(body) {
     if (!body) return null;
     if (typeof body === 'string') {
@@ -354,9 +550,33 @@
   let liveUserMeta = null;
   let workingMeta = null;
 
+  function detectMetaMode(raw) {
+    if (raw && (raw.mode === 'x-web' || raw.mode === 'legacy')) return raw.mode;
+    const vars = raw && raw.variables;
+    if (vars && typeof vars === 'object' && Object.prototype.hasOwnProperty.call(vars, 'screenName')) {
+      return 'x-web';
+    }
+    return 'legacy';
+  }
+
   function sanitizeMeta(raw) {
     if (!raw || typeof raw !== 'object') return null;
     if (typeof raw.queryId !== 'string' || !/^[A-Za-z0-9_-]{8,}$/.test(raw.queryId)) return null;
+    const mode = detectMetaMode(raw);
+    if (mode === 'x-web') {
+      const variables =
+        raw.variables && typeof raw.variables === 'object' && !Array.isArray(raw.variables)
+          ? Object.assign({}, raw.variables)
+          : Object.assign({}, XWEB_FALLBACK_VARIABLES);
+      return {
+        mode: 'x-web',
+        queryId: raw.queryId,
+        features: null,
+        fieldToggles: null,
+        variables,
+        endpoint: raw.endpoint === 'api' ? 'api' : 'proxy'
+      };
+    }
     const features =
       raw.features && typeof raw.features === 'object' && !Array.isArray(raw.features)
         ? Object.assign({}, raw.features)
@@ -369,7 +589,7 @@
       raw.variables && typeof raw.variables === 'object' && !Array.isArray(raw.variables)
         ? Object.assign({}, raw.variables)
         : Object.assign({}, FALLBACK_VARIABLES);
-    return { queryId: raw.queryId, features, fieldToggles, variables };
+    return { mode: 'legacy', queryId: raw.queryId, features, fieldToggles, variables, endpoint: 'proxy' };
   }
 
   function loadSavedMeta() {
@@ -394,10 +614,12 @@
         pageWin.localStorage.setItem(
           LS_META_KEY,
           JSON.stringify({
+            mode: meta.mode,
             queryId: meta.queryId,
             features: meta.features,
             fieldToggles: meta.fieldToggles,
             variables: meta.variables,
+            endpoint: meta.endpoint,
             savedAt: Date.now()
           })
         );
@@ -419,10 +641,10 @@
 
   /**
    * Learns the live UserByScreenName query parameters from X's own request.
-   * GET requests carry JSON in query params; POST requests can carry them in
-   * the JSON body. Returns the request's meta, if it was one.
+   * Supports both legacy (`screen_name` + features/fieldToggles) and x-web Relay
+   * (`screenName` + `__relay_internal__pv__*`).
    */
-  function recordUserLookupRequest(url, qid, queryParams, bodyParams) {
+  function recordUserLookupRequest(urlObj, qid, queryParams, bodyParams) {
     const variables = parseJsonParam(readParam(queryParams, 'variables'));
     const features = parseJsonParam(readParam(queryParams, 'features'));
     const fieldToggles = parseJsonParam(readParam(queryParams, 'fieldToggles'));
@@ -439,16 +661,26 @@
         ? bodyParams.fieldToggles
         : null;
 
+    const vars = variables || bodyVariables || null;
+    const isXweb =
+      (vars && Object.prototype.hasOwnProperty.call(vars, 'screenName')) ||
+      (!features && !bodyFeatures && urlObj && urlObj.hostname === 'api.x.com');
     const meta = sanitizeMeta({
+      mode: isXweb ? 'x-web' : 'legacy',
       queryId: qid,
-      features: features || bodyFeatures || FALLBACK_FEATURES,
-      fieldToggles: fieldToggles || bodyToggles || FALLBACK_FIELD_TOGGLES,
-      variables: variables || bodyVariables || FALLBACK_VARIABLES
+      features: isXweb ? null : features || bodyFeatures || FALLBACK_FEATURES,
+      fieldToggles: isXweb ? null : fieldToggles || bodyToggles || FALLBACK_FIELD_TOGGLES,
+      variables: vars || (isXweb ? XWEB_FALLBACK_VARIABLES : FALLBACK_VARIABLES),
+      endpoint: urlObj && urlObj.hostname === 'api.x.com' ? 'api' : 'proxy'
     });
     if (!meta) return null;
-    // Only learn from requests that look like a screen-name lookup.
-    const vars = meta.variables;
-    if (!vars || (!Object.prototype.hasOwnProperty.call(vars, 'screen_name') && !Object.keys(vars).length)) {
+    const finalVars = meta.variables;
+    if (
+      !finalVars ||
+      (!Object.prototype.hasOwnProperty.call(finalVars, 'screen_name') &&
+        !Object.prototype.hasOwnProperty.call(finalVars, 'screenName') &&
+        !Object.keys(finalVars).length)
+    ) {
       return meta;
     }
     liveUserMeta = meta;
@@ -456,7 +688,6 @@
     return meta;
   }
 
-  /** Records/updates GraphQL query ids seen in X's live traffic. */
   function recordGraphQLSuccessMeta(meta) {
     if (!meta) return;
     workingMeta = meta;
@@ -473,7 +704,7 @@
         : null;
     const vars = Object.assign({}, bodyVars || {}, variables || {});
     const screenName = vars.screen_name || vars.screenName;
-    const userId = vars.user_id || vars.userId || vars.id;
+    const userId = vars.user_id || vars.userId || vars.target_user_id || vars.targetUserId || vars.id;
     return {
       followOp: true,
       following: !UNFOLLOW_OP_RE.test(operation),
@@ -503,11 +734,6 @@
     };
   }
 
-  /**
-   * Inspects a request. Returns a meta object describing what to do with the
-   * response, or an empty object. Also captures Bearer tokens and live
-   * UserByScreenName query parameters as a side effect.
-   */
   function sniffRequest(url, method, headers, body) {
     const out = {};
     try {
@@ -515,7 +741,7 @@
       if (auth) captureBearer(auth);
 
       const urlObj = parseUrl(url);
-      if (!urlObj) return out;
+      if (!urlObj || !isXApiUrl(urlObj)) return out;
       const fullUrl = urlObj.pathname + urlObj.search;
       const queryParams = urlObj.searchParams;
       const bodyParams = paramsFromBody(body);
@@ -534,7 +760,7 @@
       out.queryId = graph[1];
 
       if (graph[2] === 'UserByScreenName') {
-        recordUserLookupRequest(fullUrl, graph[1], queryParams, bodyParams);
+        recordUserLookupRequest(urlObj, graph[1], queryParams, bodyParams);
       }
       const followMeta = parseFollowMeta(graph[2], urlObj, bodyParams, queryParams);
       if (followMeta) Object.assign(out, followMeta);
@@ -547,7 +773,6 @@
   function resolveMetaHandle(meta, responseData) {
     if (meta.handle) return meta.handle;
     if (meta.userId && idToHandle.has(meta.userId)) return idToHandle.get(meta.userId);
-    // Last resort: pull a screen_name out of the response.
     try {
       const rp = responseData && responseData.relationship_perspectives;
       if (rp && typeof responseData.screen_name === 'string' && HANDLE_RE.test(responseData.screen_name)) {
@@ -731,20 +956,34 @@
 
   let bundleScanPromise = null;
   let bundleScanAt = 0;
-  let bundleScanResult = null;
+  let bundleScanResult = null; // { queryId, mode }
 
   function extractUserLookupQid(text) {
-    const patterns = [
-      /queryId\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`][^}]{0,400}?operationName\s*:\s*["'`]UserByScreenName["'`]/,
-      /operationName\s*:\s*["'`]UserByScreenName["'`][^}]{0,400}?queryId\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/,
-      /params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`][\s\S]{0,300}?name\s*:\s*["'`]UserByScreenName["'`]/,
-      /name\s*:\s*["'`]UserByScreenName["'`][\s\S]{0,300}?params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/
+    // x-web Relay persisted query format:
+    //   params:{id:`<qid>`,metadata:{},name:`UserByScreenName`,operationKind:`query`,...}
+    const xwebPatterns = [
+      /params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`][\s\S]{0,160}?name\s*:\s*["'`]UserByScreenName["'`]/,
+      /id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]\s*,\s*metadata\s*:\s*\{[^}]*\}\s*,\s*name\s*:\s*["'`]UserByScreenName["'`]/,
+      /name\s*:\s*["'`]UserByScreenName["'`][\s\S]{0,160}?params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/
     ];
-    for (const pattern of patterns) {
+    for (const pattern of xwebPatterns) {
       const match = pattern.exec(text);
-      if (match) return match[1];
+      if (match) return { queryId: match[1], mode: 'x-web' };
+    }
+    const legacyPatterns = [
+      /queryId\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`][^}]{0,400}?operationName\s*:\s*["'`]UserByScreenName["'`]/,
+      /operationName\s*:\s*["'`]UserByScreenName["'`][^}]{0,400}?queryId\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/
+    ];
+    for (const pattern of legacyPatterns) {
+      const match = pattern.exec(text);
+      if (match) return { queryId: match[1], mode: 'legacy' };
     }
     return null;
+  }
+
+  function extractBearerFromText(text) {
+    const m = String(text || '').match(/\b(AAAA[A-Za-z0-9%_-]{60,180})\b/);
+    return m ? m[1] : null;
   }
 
   function collectBundleUrls() {
@@ -761,9 +1000,13 @@
     } catch {
       /* ignore */
     }
-    // Prefer entry/startup/client bundles; chunk discovery follows their refs.
+    // Prefer startup/entry/main/client bundles where UserByScreenName & Bearer live.
     return Array.from(urls).sort((a, b) => {
-      const score = (url) => /\/(?:entry|main|startup|client|loader|vendors|index)[^/]*\.js/i.test(url) ? 0 : 1;
+      const score = (url) => {
+        if (/\/startup[^/]*\.js/i.test(url)) return 0;
+        if (/\/(?:entry-client|entry|main|client|loader|vendors|index)[^/]*\.js/i.test(url)) return 1;
+        return 2;
+      };
       return score(a) - score(b);
     });
   }
@@ -773,8 +1016,6 @@
       if (/^https?:\/\//.test(ref)) return ref;
       const base = new URL(fromUrl);
       if (ref.startsWith('/')) return base.origin + ref;
-      // X's bundles live in .../assets/ and refer to siblings as "assets/x.js"
-      // or "./x.js".
       if (ref.startsWith('assets/')) {
         const idx = fromUrl.lastIndexOf('/assets/');
         const root = idx >= 0 ? fromUrl.slice(0, idx + 1) : fromUrl.slice(0, fromUrl.lastIndexOf('/') + 1);
@@ -796,7 +1037,7 @@
         if (resolved && /^https:\/\/abs\.twimg\.com\//.test(resolved)) out.push(resolved);
       }
     }
-    return out;
+    return out.sort((a, b) => (/\/startup/i.test(a) ? 0 : 1) - (/\/startup/i.test(b) ? 0 : 1));
   }
 
   async function fetchText(url) {
@@ -815,8 +1056,6 @@
     bundleScanPromise = (async () => {
       const initial = collectBundleUrls();
       if (initial.length === 0) {
-        // Last-resort bootstrap: X's logged-in HTML shell references the
-        // bundles too (twitter-cli uses this endpoint).
         const html = await fetchText(origin + '/i/jf/');
         const re = /https:\/\/abs\.twimg\.com\/(?:responsive-web\/client-web|x-web\/x-web)\/[^"'\s<>]+\.js/g;
         let match;
@@ -825,9 +1064,9 @@
       if (initial.length === 0) return null;
 
       const seen = new Set();
-      const queue = initial.slice(0, 12);
+      const queue = initial.slice(0, 20);
       let scanned = 0;
-      while (queue.length && scanned < 60) {
+      while (queue.length && scanned < 80) {
         const batch = queue.splice(0, 4);
         const texts = await Promise.all(
           batch.map(async (url) => {
@@ -839,10 +1078,14 @@
         );
         for (const item of texts) {
           if (!item || !item.text) continue;
+          if (!bearer) {
+            const b = extractBearerFromText(item.text);
+            if (b) bearer = b;
+          }
           const found = extractUserLookupQid(item.text);
           if (found) return found;
           for (const ref of extractChunkRefs(item.text, item.url)) {
-            if (!seen.has(ref) && queue.length < 200) queue.push(ref);
+            if (!seen.has(ref) && queue.length < 220) queue.push(ref);
           }
         }
       }
@@ -881,7 +1124,34 @@
     }
   }
 
+  function isXwebPage() {
+    try {
+      if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.appVersion) {
+        return true;
+      }
+      const scripts = document.querySelectorAll('script[src*="abs.twimg.com/x-web/"], link[href*="abs.twimg.com/x-web/"]');
+      return scripts.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
   function buildLookupUrl(meta, handle) {
+    if (meta.mode === 'x-web') {
+      const variables = Object.assign({}, XWEB_FALLBACK_VARIABLES, meta.variables || {});
+      variables.screenName = handle;
+      delete variables.screen_name;
+      const base =
+        meta.endpoint === 'api'
+          ? 'https://api.x.com/graphql/'
+          : origin + '/i/api/graphql/';
+      return (
+        base +
+        encodeURIComponent(meta.queryId) +
+        '/UserByScreenName?variables=' +
+        encodeURIComponent(JSON.stringify(variables))
+      );
+    }
     const variables = Object.assign({}, meta.variables || FALLBACK_VARIABLES);
     variables.screen_name = handle;
     if (!Object.keys(meta.variables || {}).length) variables.withGrokTranslatedBio = true;
@@ -979,10 +1249,12 @@
       }
 
       if (response.status === 400) {
-        const missing = extractMissingFeatures(body);
-        if (missing.length > 0 && attempt < 2) {
-          for (const name of missing) candidate.features[name] = true;
-          continue;
+        if (candidate.mode === 'legacy' && candidate.features) {
+          const missing = extractMissingFeatures(body);
+          if (missing.length > 0 && attempt < 2) {
+            for (const name of missing) candidate.features[name] = true;
+            continue;
+          }
         }
         return { ok: false, code: 'bad_request', queryProblem: true, message: text.slice(0, 300) };
       }
@@ -1038,6 +1310,10 @@
       const clean = sanitizeMeta(meta);
       if (!clean) return;
       const key =
+        clean.mode +
+        '|' +
+        clean.endpoint +
+        '|' +
         clean.queryId +
         '|' +
         JSON.stringify(clean.features) +
@@ -1053,40 +1329,65 @@
     add(liveUserMeta);
     add(savedMeta);
 
-    // If we have no live, saved or known-working meta yet, try the
-    // bundle-discovered id. A failed saved meta triggers a scan next time.
     const needScan = !workingMeta && !liveUserMeta && !savedMeta;
-    const scannedQid = await getScannedQid(needScan);
-    if (scannedQid) {
+    const scanned = await getScannedQid(needScan);
+    if (scanned && scanned.queryId) {
+      if (scanned.mode === 'x-web') {
+        add({ mode: 'x-web', queryId: scanned.queryId, variables: XWEB_FALLBACK_VARIABLES, endpoint: 'proxy' });
+        add({ mode: 'x-web', queryId: scanned.queryId, variables: XWEB_FALLBACK_VARIABLES, endpoint: 'api' });
+      } else {
+        add({
+          mode: 'legacy',
+          queryId: scanned.queryId,
+          features: FALLBACK_FEATURES,
+          fieldToggles: FALLBACK_FIELD_TOGGLES,
+          variables: FALLBACK_VARIABLES
+        });
+      }
+    }
+
+    const xwebFirst = isXwebPage();
+    if (xwebFirst) {
+      add({ mode: 'x-web', queryId: XWEB_QUERY_ID, variables: XWEB_FALLBACK_VARIABLES, endpoint: 'proxy' });
+      add({ mode: 'x-web', queryId: XWEB_QUERY_ID, variables: XWEB_FALLBACK_VARIABLES, endpoint: 'api' });
       add({
-        queryId: scannedQid,
+        mode: 'legacy',
+        queryId: LEGACY_QUERY_ID,
         features: FALLBACK_FEATURES,
         fieldToggles: FALLBACK_FIELD_TOGGLES,
         variables: FALLBACK_VARIABLES
       });
+    } else {
+      add({
+        mode: 'legacy',
+        queryId: LEGACY_QUERY_ID,
+        features: FALLBACK_FEATURES,
+        fieldToggles: FALLBACK_FIELD_TOGGLES,
+        variables: FALLBACK_VARIABLES
+      });
+      add({ mode: 'x-web', queryId: XWEB_QUERY_ID, variables: XWEB_FALLBACK_VARIABLES, endpoint: 'proxy' });
     }
-    add({
-      queryId: LEGACY_QUERY_ID,
-      features: FALLBACK_FEATURES,
-      fieldToggles: FALLBACK_FIELD_TOGGLES,
-      variables: FALLBACK_VARIABLES
-    });
 
     if (candidates.length === 0) return { ok: false, code: 'no_candidate' };
 
     let lastError = { ok: false, code: 'all_candidates_failed' };
-    for (const item of candidates.slice(0, 5)) {
+    for (const item of candidates.slice(0, 6)) {
       const result = await lookupWithMeta(item.meta, handle);
       if (result.ok) {
         if (result.meta) recordGraphQLSuccessMeta(result.meta);
         return result;
       }
       lastError = result;
-      if (result.code === 'rate_limited' || result.code === 'unauthorized' || result.code === 'forbidden' || result.code === 'no_csrf' || result.code === 'network') {
+      if (
+        result.code === 'rate_limited' ||
+        result.code === 'unauthorized' ||
+        result.code === 'forbidden' ||
+        result.code === 'no_csrf' ||
+        result.code === 'network'
+      ) {
         return result;
       }
       if (result.queryProblem) {
-        // The saved meta is stale; forget it so the next lookup re-learns.
         if (savedMeta && savedMeta.queryId === item.meta.queryId) {
           savedMeta = null;
           try {
@@ -1116,7 +1417,6 @@
 
   function estimateQueueWaitMs() {
     if (queue.length === 0) return 0;
-    const now = Date.now();
     const perItem = Math.max(MIN_LOOKUP_INTERVAL_MS, 60000 / MAX_LOOKUPS_PER_MINUTE);
     return queue.length * perItem;
   }
@@ -1205,7 +1505,6 @@
       post(Object.assign({ requestId }, base));
     }
     if (!result.ok && result.code !== 'rate_limited') {
-      // Keep UI responsive about lookup health without spamming page console.
       post({ type: 'lookup-error', handle: item.handle, code: result.code || 'error' });
     }
   }
@@ -1224,6 +1523,7 @@
         const tweets = Object.create(null);
         for (const [id, tweet] of tweetsBuffer) tweets[id] = tweet;
         post({ type: 'tweets', tweets, snapshot: true });
+        if (viewerHandle) post({ type: 'viewer', handle: viewerHandle });
         post({ type: 'interceptor-ready', queuedLookups: queue.length + activeLookups });
       } else if (data.type === 'lookup') {
         enqueueLookup(data.handle, data.requestId);
@@ -1237,9 +1537,6 @@
     if (document.visibilityState === 'visible') pumpLookups();
   });
 
-  // Kick off a lazy bundle scan shortly after start when idle, so the first
-  // active lookup does not pay the whole discovery cost. It performs no
-  // authenticated/session requests.
   setTimeout(() => {
     try {
       if (!savedMeta && !liveUserMeta) getScannedQid(false);

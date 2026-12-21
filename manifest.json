@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Feed Sieve X",
   "short_name": "Feed Sieve X",
-  "version": "0.6.4",
+  "version": "0.7.0",
   "description": "__MSG_extDescription__",
   "minimum_chrome_version": "111",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm/g/6VqInb42v8iYquM/NPzF13kAEwgYDWapEyc0sfXlM9WRfI09HRrM9wHKjFn/gxKo0ifnh35OgEDgokvEDx8MfMKfV/eiqk0oETlZK33giqtF7MQ+YG2VNU4zcTZ4mAvyc/RUKWr1s2/FLkHs1QOK7gnvkE0KFh8pMWTSEuVOI5sszi3EadO38EJ3x0WDKwldyloXRB7BCsl6G5zwugPfNeGwv/fw+H6zdQyUXCUiaiqBsf4p58Ka88W+lEo+KGxwWQ9/s0sZX0YwGcUCFy4nGmC4REVbWFak8XDovuJQbRPBd59ATQiNoEUMLSbwN7HAXeddOrJMq8NJa9Z0OQIDAQAB",
@@ -44,6 +44,7 @@
       "js": [
         "src/i18n.js",
         "src/shared.js",
+        "src/dom-adapter.js",
         "src/content.js"
       ],
       "css": [

@@ -18,7 +18,8 @@ Define rules over tweet content and author relationship to hide or collapse matc
 - **AI classifiers** — Apple FM running **locally** on your Mac, or built-in OpenAI / DeepSeek / OpenRouter / Claude APIs, or a custom OpenAI-compatible endpoint. Online classification and rule writing/learning can use different providers/models.
 - **AI rule writer & learning** — describe a rule or block example tweets, add optional instructions, get tested rule options, and choose which to add. Requested keywords become fast preconditions checked before the AI model.
 - **Block button** — block a tweet from its action bar to collect examples; hidden when the master switch is off.
-- **Popup & options** — live stats, reveal mode with overlaid reason labels, rule editor, import/export, Chinese/English UI.
+- **Popup, badge & options** — toolbar icon badge showing `blocked/pending` counts per X tab, live stats, reveal mode with overlaid reason labels, rule editor, import/export, Chinese/English UI.
+- **Resilient X support** — works on both X’s new `x-web` client (without `data-testid`) and the classic client, with layered DOM fallbacks and passive GraphQL enrichment.
 
 ## Install
 
@@ -54,14 +55,17 @@ Each rule has a name, `all`/`any` match mode, conditions, and an action.
 
 Use the visual rule editor or **Write rule with AI**; use **Learn from blocked posts** to generate rule options from examples. Export/import rules as JSON from the options page.
 
-## Tests
+## Tests & CI
 
 ```bash
 node --test test/shared.test.js
 CHROME_PATH="/path/to/Google Chrome for Testing" node test/e2e.mjs
+node scripts/check-x-compat.mjs
 ```
 
-Latest local run: **15 unit tests**, **40 E2E checks** passed (Chrome for Testing 159 / macOS 27, Apple FM available).
+Latest local run: **17 unit tests**, **42 E2E checks**, and live X compatibility check passed (Chrome for Testing 159 / macOS 27, Apple FM available).
+
+Hourly GitHub Actions workflow (`.github/workflows/x-compat-monitor.yml`) checks live X bundles and DOM. When drift is detected, it runs `pi` with DeepSeek to open a verified fix PR. Configure `DEEPSEEK_API_KEY` in repository **Settings → Secrets and variables → Actions** and enable **Allow GitHub Actions to create and approve pull requests** in **Settings → Actions → General**.
 
 ## Privacy & limitations
 

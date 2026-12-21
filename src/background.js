@@ -1293,9 +1293,82 @@ function enqueueClassify(message, sendResponse) {
   }
 }
 
+/* ------------------------------------------------------------- action badge */
+
+const badgedTabs = new Set();
+
+function applyTabBadge(tabId, message) {
+  if (typeof tabId !== 'number' || !chrome.action) return;
+  const computed =
+    message && message.badge && typeof message.badge.text === 'string'
+      ? message.badge
+      : S.formatBadgeState(message);
+  badgedTabs.add(tabId);
+  try {
+    chrome.action.setBadgeText({ tabId, text: computed.text || '' }, () => {
+      void chrome.runtime.lastError;
+    });
+    if (computed.color) {
+      chrome.action.setBadgeBackgroundColor({ tabId, color: computed.color }, () => {
+        void chrome.runtime.lastError;
+      });
+    }
+    if (computed.textColor && typeof chrome.action.setBadgeTextColor === 'function') {
+      chrome.action.setBadgeTextColor({ tabId, color: computed.textColor }, () => {
+        void chrome.runtime.lastError;
+      });
+    }
+    if (computed.title && typeof chrome.action.setTitle === 'function') {
+      chrome.action.setTitle({ tabId, title: computed.title }, () => {
+        void chrome.runtime.lastError;
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearTabBadge(tabId) {
+  if (typeof tabId !== 'number' || !chrome.action) return;
+  badgedTabs.delete(tabId);
+  try {
+    chrome.action.setBadgeText({ tabId, text: '' }, () => {
+      void chrome.runtime.lastError;
+    });
+    if (typeof chrome.action.setTitle === 'function') {
+      chrome.action.setTitle({ tabId, title: 'Feed Sieve X' }, () => {
+        void chrome.runtime.lastError;
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo && changeInfo.status === 'loading' && badgedTabs.has(tabId)) {
+      clearTabBadge(tabId);
+    }
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    badgedTabs.delete(tabId);
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return undefined;
   const type = message.type;
+
+  if (type === 'feed-sieve:update-badge') {
+    const tabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+    if (tabId !== null) applyTabBadge(tabId, message);
+    sendResponse({ ok: true });
+    return undefined;
+  }
 
   if (type === 'feed-sieve:classifier-status') {
     classifierStatus(message.provider || 'apple-fm')

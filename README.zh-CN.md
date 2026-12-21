@@ -18,7 +18,8 @@
 - **AI 分类** — 在你的 Mac 本地运行的 Apple FM，或内置 OpenAI / DeepSeek / OpenRouter / Claude，以及自定义 OpenAI 兼容接口；在线分类和规则生成/学习可分别选择提供方和模型。
 - **AI 写规则与学习** — 描述需求或屏蔽示例推文，可附加额外指令，在通过测试的规则选项中勾选添加；指定关键词会作为快速前置条件，在 AI 模型前生效。
 - **屏蔽按钮** — 通过推文操作栏的屏蔽按钮收集示例；总开关关闭时隐藏。
-- **弹窗与设置页** — 实时统计、带原因浮层标签的显示模式、规则编辑、导入导出、中英文界面。
+- **弹窗、图标徽章与设置页** — Chrome 工具栏图标实时显示当前 X 标签页的 `已屏蔽/待处理` 数量，支持实时统计、带原因浮层标签的显示模式、规则编辑、导入导出和中英文界面。
+- **稳健的 X 兼容层** — 同时支持 X 新版 `x-web`（无 `data-testid`）与经典版界面，采用多层 DOM 回退与被动 GraphQL 补全。
 
 ## 安装
 
@@ -54,14 +55,17 @@ bash native/install.sh
 
 可在设置页使用可视化规则编辑器、**用 AI 写规则**，或在屏蔽推文后用 **从屏蔽推文学习** 生成选项；设置页支持 JSON 导入/导出规则。
 
-## 测试
+## 测试与自动监测 CI
 
 ```bash
 node --test test/shared.test.js
 CHROME_PATH="/path/to/Google Chrome for Testing" node test/e2e.mjs
+node scripts/check-x-compat.mjs
 ```
 
-最近一次本地运行：**15 个单元测试**、**40 项 E2E 检查** 全部通过（Chrome for Testing 159 / macOS 27，Apple FM 可用）。
+最近一次本地运行：**17 个单元测试**、**42 项 E2E 检查**及线上 X 兼容性检测全部通过（Chrome for Testing 159 / macOS 27，Apple FM 可用）。
+
+仓库内置每小时运行一次的 GitHub Actions 工作流（`.github/workflows/x-compat-monitor.yml`），监测线上 X 前端资源与 DOM 变化；检测到变更时自动调用 `pi` 搭配 DeepSeek 修复并提交通过验证的 PR。请在仓库 **Settings → Secrets and variables → Actions** 中添加 `DEEPSEEK_API_KEY`，并在 **Settings → Actions → General** 中开启 **Allow GitHub Actions to create and approve pull requests**。
 
 ## 隐私与限制
 

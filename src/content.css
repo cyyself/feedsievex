@@ -10,6 +10,15 @@ article[data-feed-sieve-state="hidden"] {
   display: none !important;
 }
 
+/* In X's x-web layout, timeline tweets sit inside a bordered/padded row wrapper.
+ * Hide the row wrapper too so hidden tweets don't leave empty strips behind. */
+div[role="article"]:has(> article.feed-sieve-hidden),
+div[role="article"]:has(> article[data-feed-sieve-state="hidden"]),
+div[data-navigation-stop]:has(> article.feed-sieve-hidden),
+div[data-navigation-stop]:has(> article[data-feed-sieve-state="hidden"]) {
+  display: none !important;
+}
+
 article.feed-sieve-collapsed,
 article[data-feed-sieve-state="collapsed"] {
   display: block !important;
@@ -113,7 +122,7 @@ article[data-feed-sieve-state="revealed"]::before {
 .feed-sieve-block-slot {
   display: flex !important;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: center;
   flex: 0 0 34px !important;
   width: 34px !important;
   min-width: 34px !important;

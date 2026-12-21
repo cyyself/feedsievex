@@ -1330,6 +1330,43 @@
     return custom || defaultPlaceholder(rule);
   }
 
+  function formatBadgeText(blocked, pending) {
+    const b = Math.max(0, Math.floor(Number(blocked) || 0));
+    const p = Math.max(0, Math.floor(Number(pending) || 0));
+    // Chrome action badges fit up to ~4 ASCII characters cleanly.
+    // Always display blocked/pending so both counts stay visible at a glance.
+    const pair = String(b) + '/' + String(p);
+    if (pair.length <= 4) return pair;
+    if (p === 0) return b > 99 ? '99+' : String(b);
+    if (b >= 100 && p < 10) return '9+/' + String(p);
+    if (b < 10 && p >= 100) return String(b) + '/9+';
+    if (b < 100) return String(b) + '/…';
+    return '99+';
+  }
+
+  function formatBadgeState(stats) {
+    if (!stats || typeof stats !== 'object') {
+      return { text: '', color: '#1d9bf0', textColor: '#ffffff', title: 'Feed Sieve X' };
+    }
+    if (stats.enabled === false) {
+      return {
+        text: 'OFF',
+        color: '#64748b',
+        textColor: '#ffffff',
+        title: tr('Feed Sieve X — Off')
+      };
+    }
+    const blocked = Math.max(0, Math.floor(Number(stats.blocked !== undefined ? stats.blocked : stats.matched) || 0));
+    const pending = Math.max(0, Math.floor(Number(stats.pending) || 0));
+    const text = formatBadgeText(blocked, pending);
+    let color = '#64748b';
+    if (pending > 0) color = '#d97706';
+    else if (blocked > 0) color = '#1d9bf0';
+    const baseTitle = tr('Feed Sieve X — {blocked} blocked, {pending} pending', { blocked, pending });
+    const title = stats.revealAll ? baseTitle + ' (' + tr('Reveal mode on') + ')' : baseTitle;
+    return { text, color, textColor: '#ffffff', title };
+  }
+
   function templateRule(templateId) {
     const base = TEMPLATES[templateId] || TEMPLATES.blank;
     const rule = clone(base);
@@ -1385,6 +1422,8 @@
     defaultPlaceholder,
     buildThreadText,
     placeholderLabel,
+    formatBadgeText,
+    formatBadgeState,
     templateRule,
     valueLabel
   };

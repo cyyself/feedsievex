@@ -296,6 +296,8 @@
 
     // ---------------------------------------------------------------- popup
     'Content blocker for X': 'X 内容屏蔽器',
+    'Feed Sieve X — Off': 'Feed Sieve X — 已关闭',
+    'Feed Sieve X — {blocked} blocked, {pending} pending': 'Feed Sieve X — 已屏蔽 {blocked} 条，待处理 {pending} 条',
     'On': '开',
     'Off': '关',
     'Checking this page…': '正在检查此页面…',

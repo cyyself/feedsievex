@@ -15,6 +15,11 @@
     console.error('[Feed Sieve X] shared.js was not loaded.');
     return;
   }
+  const D = globalThis.FeedSieveDomAdapter;
+  if (!D) {
+    console.error('[Feed Sieve X] dom-adapter.js was not loaded.');
+    return;
+  }
   const I18N = globalThis.FeedSieveI18N || null;
   const T = (text, params) => (I18N ? I18N.t(text, params) : text);
 
@@ -33,27 +38,7 @@
   const CLASSIFIER_STATUS_RECHECK_MS = 2 * 60 * 1000;
   const PROCESS_DEBOUNCE_MS = 70;
 
-  const RESERVED_ROUTES = new Set([
-    'home', 'explore', 'notifications', 'messages', 'i', 'search', 'settings', 'compose',
-    'login', 'logout', 'signup', 'tos', 'privacy', 'about', 'jobs', 'download', 'hashtag',
-    'intent', 'share', 'account', 'oauth', 'welcome', 'who_to_follow', 'connect_people',
-    'topics', 'trends', 'x', 'help', 'support', 'developer', 'live', 'lists', 'communities',
-    'spaces', 'premium', 'verified', 'verified-choose', 'creator', 'bookmarks', 'grok',
-    'premium_sign_up', 'jobs', 'explore', 'status'
-  ]);
-
-  const CONTENT_SELECTOR = [
-    '[data-testid="tweetText"]',
-    '[data-testid="quoteTweet"]',
-    '[data-testid="socialContext"]',
-    '[data-testid="User-Name"]',
-    '[data-testid="card.wrapper"]',
-    '[data-testid="tweetPhoto"]',
-    '[data-testid="videoPlayer"]',
-    '[data-testid="icon-verified"]',
-    '[data-testid="placementTracking"]',
-    '[data-testid="share"]'
-  ].join(', ');
+  const CONTENT_SELECTOR = D.CONTENT_SELECTOR;
 
   /* ------------------------------------------------------------------ state */
 
@@ -86,7 +71,8 @@
     currentHref: location.href,
     started: false,
     relationPersistTimer: 0,
-    classifierPersistTimer: 0
+    classifierPersistTimer: 0,
+    lastBadgeSig: ''
   };
 
   /* ------------------------------------------------------------ small utils */
@@ -254,266 +240,21 @@
   /* --------------------------------------------------------- DOM extraction */
 
   function closestArticle(node) {
-    if (!node) return null;
-    const el = node.nodeType === 1 ? node : node.parentElement;
-    return el && el.closest ? el.closest('article[data-testid="tweet"]') : null;
-  }
-
-  function ownedByArticle(el, article) {
-    return el && el.closest && el.closest('article[data-testid="tweet"]') === article;
-  }
-
-  function extractHandleFromElement(el) {
-    if (!el) return '';
-    const links = el.querySelectorAll('a[href]');
-    for (const link of links) {
-      const href = (link.getAttribute('href') || '').split(/[?#]/)[0];
-      const match = href.match(/^\/([A-Za-z0-9_]{1,15})\/?$/);
-      if (match) {
-        const handle = match[1].toLowerCase();
-        if (!RESERVED_ROUTES.has(handle)) return handle;
-      }
-    }
-    const text = el.textContent || '';
-    const match = text.match(/@([A-Za-z0-9_]{1,15})\b/);
-    if (match) {
-      const handle = match[1].toLowerCase();
-      if (!RESERVED_ROUTES.has(handle)) return handle;
-    }
-    return '';
-  }
-
-  /** Collects text nodes (and <br> newlines) while ignoring images/svgs/scripts. */
-  function extractVisibleText(root) {
-    if (!root) return '';
-    let out = '';
-    const stack = [root];
-    while (stack.length) {
-      const node = stack.pop();
-      if (!node) continue;
-      if (node.nodeType === 3) {
-        out += node.nodeValue || '';
-        continue;
-      }
-      if (node.nodeType !== 1) continue;
-      const tag = node.tagName;
-      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'SVG' || tag === 'IMG') {
-        continue;
-      }
-      if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || node.getAttribute('role') === 'button') {
-        continue;
-      }
-      const testid = node.getAttribute('data-testid') || '';
-      if (testid === 'tweet-text-show-more-link' || testid === 'tweet-text-show-less-link') {
-        continue;
-      }
-      if (tag === 'BR') {
-        out += '\n';
-        continue;
-      }
-      const children = node.childNodes;
-      for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
-    }
-    return out.replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  }
-
-  function extractTweetKey(article, quoteRoot, authorHandle, text, quotedText) {
-    try {
-      const links = article.querySelectorAll('a[href*="/status/"]');
-      for (const link of links) {
-        if (quoteRoot && quoteRoot.contains(link)) continue;
-        if (!ownedByArticle(link, article)) continue;
-        const match = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
-        if (match) return 'id:' + match[1];
-      }
-    } catch {
-      /* ignore */
-    }
-    return 'sig:' + authorHandle + '|' + S.hashString(text + '\u0000' + quotedText);
+    return D.closestTweetArticle(node);
   }
 
   function extractFacts(article) {
-    const facts = {
-      text: '',
-      quotedText: '',
-      fullText: '',
-      parentText: '',
-      threadText: '',
-      tweetId: '',
-      textLanguage: 'none',
-      charCount: 0,
-      letterCount: 0,
-      hasMedia: false,
-      hasLink: false,
-      isQuote: false,
-      isReply: false,
-      isRepost: false,
-      isPromoted: false,
-      socialContext: '',
-      authorHandle: '',
-      authorVerified: false,
-      key: ''
-    };
-    if (!article) return facts;
-
-    // Quote container: current X DOM uses [data-testid="quoteTweet"]; older
-    // variants nested an <article data-testid="tweet"> inside the main one.
-    let quoteRoot = null;
-    try {
-      const quoteEl = article.querySelector('[data-testid="quoteTweet"]');
-      if (quoteEl && ownedByArticle(quoteEl, article)) quoteRoot = quoteEl;
-      if (!quoteRoot) {
-        const nested = article.querySelector('article[data-testid="tweet"]');
-        if (nested) quoteRoot = nested;
-      }
-    } catch {
-      quoteRoot = null;
+    const base = D.extractFacts(article, S, null);
+    if (base.tweetId && state.tweets.has(base.tweetId)) {
+      return D.extractFacts(article, S, state.tweets.get(base.tweetId));
     }
-    const inQuote = (el) => !!(quoteRoot && quoteRoot.contains(el));
-
-    let userNameEls = [];
-    let textEls = [];
-    try {
-      userNameEls = Array.from(article.querySelectorAll('[data-testid="User-Name"]')).filter((el) => ownedByArticle(el, article));
-      textEls = Array.from(article.querySelectorAll('[data-testid="tweetText"]')).filter((el) => ownedByArticle(el, article));
-    } catch {
-      /* ignore */
-    }
-
-    const mainUserName = userNameEls.find((el) => !inQuote(el)) || userNameEls[0] || null;
-    let mainTextEl = textEls.find((el) => !inQuote(el) && !el.closest('[data-testid="quoteTweet"]')) || null;
-
-    // If no User-Name could be found through the main path, fall back to any
-    // User-Name not inside a quote container.
-    const authorHandle = extractHandleFromElement(mainUserName);
-    const authorVerified = !!(mainUserName && (
-      mainUserName.querySelector('[data-testid="icon-verified"]') ||
-      Array.from(mainUserName.querySelectorAll('svg[aria-label]')).some((svg) =>
-        /verif|认证|認證|認証/i.test(svg.getAttribute('aria-label') || '')
-      )
-    ));
-
-
-    let text = mainTextEl ? extractVisibleText(mainTextEl) : '';
-    // Some media-only / poll / card tweets have no tweetText. If a text node
-    // exists alongside a quote, prefer the first non-quote text element.
-    if (!mainTextEl && textEls.length > 0) {
-      mainTextEl = textEls.find((el) => !inQuote(el)) || null;
-      text = mainTextEl ? extractVisibleText(mainTextEl) : '';
-    }
-
-    let quotedText = '';
-    let quotedTextEl = null;
-    if (quoteRoot) {
-      const quoteTextEls = Array.from(quoteRoot.querySelectorAll('[data-testid="tweetText"]'));
-      quotedTextEl = quoteTextEls[0] || null;
-      quotedText = quotedTextEl ? extractVisibleText(quotedTextEl) : '';
-    } else {
-      // Fallback for DOM variants without a quoteTweet wrapper: a second
-      // tweetText owned by the main article.
-      quotedTextEl = textEls.find((el) => el !== mainTextEl && !inQuote(el)) || null;
-      quotedText = quotedTextEl ? extractVisibleText(quotedTextEl) : '';
-    }
-
-    const isQuote = !!quoteRoot || !!quotedText || userNameEls.length > 1;
-
-    let socialContext = '';
-    try {
-      const scEl = Array.from(article.querySelectorAll('[data-testid="socialContext"]')).find(
-        (el) => ownedByArticle(el, article) && !inQuote(el)
-      );
-      socialContext = scEl ? extractVisibleText(scEl) : '';
-    } catch {
-      socialContext = '';
-    }
-    const isRepost = /(reposted|retweeted|repost\b|retweet\b|转帖|已转帖|转推|轉推|已转推|轉貼|リポスト|리포스트|repostado|reposté|reposte|ripubblicato)/i.test(socialContext);
-    const isReply = /(replying to|reply to|回复|回覆|返信|respondiendo|en réponse|antwort auf|rispondendo|respondendo|в ответ|ردًا على|返信先)/i.test(socialContext);
-
-    let isPromoted = false;
-    try {
-      const placement = article.querySelector('[data-testid="placementTracking"]');
-      isPromoted = !!(placement && !inQuote(placement)) || !!article.closest('[data-testid="placementTracking"]');
-    } catch {
-      isPromoted = false;
-    }
-
-    let hasMedia = false;
-    try {
-      const media = article.querySelectorAll(
-        '[data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="card.layoutLarge.media"], [data-testid="card.layoutSmall.media"]'
-      );
-      for (const el of media) {
-        if (inQuote(el)) continue;
-        if (!ownedByArticle(el, article)) continue;
-        hasMedia = true;
-        break;
-      }
-    } catch {
-      hasMedia = false;
-    }
-
-    let hasLink = false;
-    try {
-      if (mainTextEl && mainTextEl.querySelector('a[href^="http"]')) hasLink = true;
-      if (!hasLink) {
-        const cards = article.querySelectorAll('[data-testid="card.wrapper"]');
-        for (const card of cards) {
-          if (inQuote(card) || !ownedByArticle(card, article)) continue;
-          hasLink = true;
-          break;
-        }
-      }
-    } catch {
-      hasLink = false;
-    }
-    if (!hasLink && /\b(?:https?:\/\/|t\.co\/|www\.)/i.test(text)) hasLink = true;
-
-    const analysis = S.analyzeText(text);
-    facts.text = text;
-    facts.quotedText = quotedText;
-    facts.fullText = [text, quotedText].filter(Boolean).join('\n');
-    facts.textLanguage = analysis.textLanguage;
-    facts.charCount = analysis.charCount;
-    facts.letterCount = analysis.letterCount;
-    facts.hasMedia = hasMedia;
-    facts.hasLink = hasLink;
-    facts.isQuote = isQuote;
-    facts.isReply = isReply;
-    facts.isRepost = isRepost;
-    facts.isPromoted = isPromoted;
-    facts.socialContext = socialContext;
-    facts.authorHandle = authorHandle;
-    facts.authorVerified = authorVerified;
-    facts.key = extractTweetKey(article, quoteRoot, authorHandle, text, quotedText);
-    facts.tweetId = facts.key.startsWith('id:') ? facts.key.slice(3) : '';
-    return facts;
+    return base;
   }
 
   /* -------------------------------------------------------------- own handle */
 
-  function parseProfileHref(href) {
-    const match = String(href || '').split(/[?#]/)[0].match(/^\/([A-Za-z0-9_]{1,15})\/?$/);
-    if (!match) return '';
-    const handle = match[1].toLowerCase();
-    return RESERVED_ROUTES.has(handle) ? '' : handle;
-  }
-
   function detectOwnHandle() {
-    try {
-      const profileLink = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-      if (profileLink) {
-        const fromHref = parseProfileHref(profileLink.getAttribute('href'));
-        if (fromHref) return fromHref;
-      }
-      const switcher = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
-      if (switcher) {
-        const match = (switcher.textContent || '').match(/@([A-Za-z0-9_]{1,15})\b/);
-        if (match) return match[1].toLowerCase();
-      }
-    } catch {
-      /* ignore */
-    }
-    return '';
+    return D.detectOwnHandle(document);
   }
 
   function updateOwnHandle() {
@@ -662,12 +403,29 @@
       if (!/^\d+$/.test(id)) continue;
       const tweet = tweets[id];
       if (!tweet || typeof tweet.text !== 'string') continue;
-      const next = {
-        text: tweet.text.slice(0, 4000),
-        replyToId: /^\d+$/.test(String(tweet.replyToId || '')) ? String(tweet.replyToId) : ''
-      };
       const prev = state.tweets.get(id);
-      if (prev && prev.text === next.text && prev.replyToId === next.replyToId) continue;
+      const next = {
+        text: (tweet.text || (prev && prev.text) || '').slice(0, 4000),
+        replyToId: /^\d+$/.test(String(tweet.replyToId || '')) ? String(tweet.replyToId) : (prev && prev.replyToId) || ''
+      };
+      if (tweet.quotedText || (prev && prev.quotedText)) next.quotedText = String(tweet.quotedText || prev.quotedText).slice(0, 2000);
+      if (tweet.authorHandle || (prev && prev.authorHandle)) next.authorHandle = String(tweet.authorHandle || prev.authorHandle).toLowerCase();
+      if (tweet.authorVerified || (prev && prev.authorVerified)) next.authorVerified = true;
+      if (tweet.isRepost || (prev && prev.isRepost)) next.isRepost = true;
+      if (tweet.isQuote || (prev && prev.isQuote)) next.isQuote = true;
+      if (tweet.isPromoted || (prev && prev.isPromoted)) next.isPromoted = true;
+      if (tweet.hasMedia || (prev && prev.hasMedia)) next.hasMedia = true;
+      if (tweet.hasLink || (prev && prev.hasLink)) next.hasLink = true;
+      if (
+        prev &&
+        prev.text === next.text &&
+        prev.replyToId === next.replyToId &&
+        prev.quotedText === next.quotedText &&
+        prev.authorHandle === next.authorHandle &&
+        !!prev.isPromoted === !!next.isPromoted
+      ) {
+        continue;
+      }
       if (!state.tweets.has(id) && state.tweets.size >= MAX_TWEETS) {
         const oldest = state.tweets.keys().next().value;
         if (oldest !== undefined) state.tweets.delete(oldest);
@@ -677,6 +435,7 @@
     }
     if (changed) {
       state.recheckAll = true;
+      state.reextractAll = true;
       scheduleProcess();
     }
   }
@@ -770,7 +529,7 @@
   function requestClassification(request) {
     if (!request || !request.key) return;
     if (state.classifierInflight.has(request.key)) return;
-    if (request.provider !== 'apple-fm' && request.provider !== 'openai-compatible') return;
+    if (!S.CLASSIFIER_PROVIDERS.some((p) => p.id === request.provider)) return;
 
     state.classifierInflight.add(request.key);
     sendRuntimeMessage(
@@ -995,20 +754,9 @@
   }
 
   function findActionBar(article) {
-    const share = article.querySelector('[data-testid="share"]');
-    if (share) {
-      const group = share.closest('[role="group"]');
-      if (group && article.contains(group) && group.querySelector('[data-testid="like"]')) return group;
-      let node = share.parentElement;
-      while (node && node !== article) {
-        if (node.querySelector('[data-testid="reply"]') && node.querySelector('[data-testid="like"]')) return node;
-        node = node.parentElement;
-      }
-    }
-    for (const group of article.querySelectorAll('[role="group"]')) {
-      if (group.querySelector('[data-testid="like"]')) return group;
-    }
-    return null;
+    const quoteRoot = D.findQuoteRoot(article);
+    const slots = D.getAriaSlots(article, quoteRoot);
+    return D.findActionBar(article, quoteRoot, slots);
   }
 
   function removeBlockButton(article) {
@@ -1152,6 +900,13 @@
       matchedRuleName: matchedRule ? matchedRule.name : null,
       applied: shouldApply,
       pendingFollow: !!(state.settings.enabled && needsFollowLookup),
+      activePendingFollow: !!(
+        state.settings.enabled &&
+        needsFollowLookup &&
+        state.settings.followLookupsEnabled &&
+        handle &&
+        state.lookupPending.has(handle)
+      ),
       pendingClassifier: !!(state.settings.enabled && pendingClassifier),
       revealed: revealed,
       appliedState: visual.appliedState,
@@ -1165,28 +920,33 @@
   function markArticleDirty(node) {
     if (!node) return;
     if (node.nodeType === 1) {
-      if (node.matches && node.matches('article[data-testid="tweet"]')) {
+      if (node.matches && node.matches('.feed-sieve-block-slot, [data-feed-sieve-block]')) return;
+      if (D.isTweetArticle(node)) {
         state.dirty.add(node);
         return;
       }
       if (node.querySelectorAll) {
-        const nested = node.querySelectorAll('article[data-testid="tweet"]');
+        const nested = D.findTweetArticles(node);
         for (const a of nested) state.dirty.add(a);
       }
       const owner = closestArticle(node);
-      if (owner) {
-        if ((node.closest && node.closest(CONTENT_SELECTOR)) || (node.querySelector && node.querySelector(CONTENT_SELECTOR))) {
+      if (owner && !D.isInsideComposer(node, owner)) {
+        if (
+          (node.closest && node.closest(CONTENT_SELECTOR)) ||
+          (node.querySelector && node.querySelector(CONTENT_SELECTOR)) ||
+          node.tagName === 'ARTICLE'
+        ) {
           state.dirty.add(owner);
         }
       }
     } else if (node.nodeType === 3) {
       const owner = closestArticle(node);
-      if (owner) state.dirty.add(owner);
+      if (owner && !D.isInsideComposer(node.parentElement, owner)) state.dirty.add(owner);
     }
   }
 
   function processNow() {
-    const articles = Array.from(document.querySelectorAll('article[data-testid="tweet"]'));
+    const articles = D.findTweetArticles(document);
     const href = location.href;
     if (href !== state.currentHref) {
       state.currentHref = href;
@@ -1214,6 +974,7 @@
     state.dirty.clear();
     state.recheckAll = false;
     state.reextractAll = false;
+    syncBadge(false);
   }
 
   function scheduleProcess(delay) {
@@ -1288,9 +1049,9 @@
         }
         if (mutation.type === 'characterData') {
           const owner = closestArticle(target);
-          if (owner) {
+          if (owner && !D.isInsideComposer(target.parentElement, owner)) {
             const parent = target.parentElement;
-            if (parent && parent.closest && parent.closest(CONTENT_SELECTOR)) {
+            if (!parent || !parent.closest || !parent.closest('.feed-sieve-block-slot')) {
               state.dirty.add(owner);
               touched = true;
             }
@@ -1300,12 +1061,14 @@
         if (mutation.type === 'childList') {
           if (target && target.nodeType) {
             const owner = closestArticle(target);
-            if (owner) {
+            if (owner && !D.isInsideComposer(target.nodeType === 1 ? target : target.parentElement, owner)) {
               const targetEl = target.nodeType === 1 ? target : target.parentElement;
-              if (targetEl && targetEl.closest && targetEl.closest(CONTENT_SELECTOR)) {
+              if (targetEl && targetEl.closest && targetEl.closest('.feed-sieve-block-slot')) {
+                // Ignore our own button mutations.
+              } else if (targetEl && targetEl.closest && targetEl.closest(CONTENT_SELECTOR)) {
                 state.dirty.add(owner);
                 touched = true;
-              } else if (targetEl && targetEl.matches && targetEl.matches('article[data-testid="tweet"]')) {
+              } else if (targetEl && D.isTweetArticle(targetEl)) {
                 state.dirty.add(owner);
                 touched = true;
               }
@@ -1374,10 +1137,11 @@
   /* ------------------------------------------------------------------ stats */
 
   function computeStats() {
-    const articles = Array.from(document.querySelectorAll('article[data-testid="tweet"]'));
+    const articles = D.findTweetArticles(document);
     let matched = 0;
     let applied = 0;
     let revealed = 0;
+    let pending = 0;
     let pendingFollow = 0;
     let pendingClassifier = 0;
     const byRule = Object.create(null);
@@ -1392,6 +1156,7 @@
       }
       if (st.pendingFollow) pendingFollow += 1;
       if (st.pendingClassifier) pendingClassifier += 1;
+      if (st.activePendingFollow || st.pendingClassifier) pending += 1;
     }
     const providers = S.CLASSIFIER_PROVIDERS.map((p) => {
       const st = getProviderStatus(p.id);
@@ -1404,10 +1169,12 @@
     });
     return {
       enabled: !!state.settings.enabled,
+      layout: D.detectLayout(document),
       total: articles.length,
       matched,
       applied,
       revealed,
+      pending,
       pendingFollow,
       pendingClassifier,
       byRule,
@@ -1417,6 +1184,47 @@
       providers,
       lastClassifierError: state.lastClassifierError
     };
+  }
+
+  function syncBadge(force) {
+    try {
+      const stats = computeStats();
+      const lang = I18N ? I18N.getLang() : 'en';
+      const sig = [
+        stats.enabled ? 1 : 0,
+        stats.matched,
+        stats.pending,
+        stats.revealAll ? 1 : 0,
+        lang
+      ].join(':');
+      if (!force && sig === state.lastBadgeSig) return;
+      state.lastBadgeSig = sig;
+      const badge = S.formatBadgeState({
+        enabled: stats.enabled,
+        blocked: stats.matched,
+        pending: stats.pending,
+        revealAll: stats.revealAll
+      });
+      chrome.runtime.sendMessage(
+        {
+          type: 'feed-sieve:update-badge',
+          enabled: stats.enabled,
+          blocked: stats.matched,
+          applied: stats.applied,
+          pending: stats.pending,
+          pendingFollow: stats.pendingFollow,
+          pendingClassifier: stats.pendingClassifier,
+          revealAll: stats.revealAll,
+          total: stats.total,
+          badge
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
+    } catch {
+      /* ignore */
+    }
   }
 
   /* --------------------------------------------------------------- messaging */
@@ -1430,6 +1238,13 @@
         handleRelationSnapshot(data.users);
       } else if (data.type === 'tweets') {
         handleTweetSnapshot(data.tweets);
+      } else if (data.type === 'viewer' && typeof data.handle === 'string') {
+        const handle = data.handle.toLowerCase();
+        if (D.HANDLE_RE.test(handle) && handle !== state.ownHandle) {
+          state.ownHandle = handle;
+          state.recheckAll = true;
+          scheduleProcess();
+        }
       } else if (data.type === 'lookup-result') {
         handleLookupResult(data);
       }

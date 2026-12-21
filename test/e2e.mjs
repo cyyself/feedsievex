@@ -453,7 +453,7 @@ async function startServer() {
         let handle = '';
         try {
           const vars = JSON.parse(url.searchParams.get('variables') || '{}');
-          handle = String(vars.screen_name || '').toLowerCase();
+          handle = String(vars.screen_name || vars.screenName || '').toLowerCase();
         } catch {
           /* ignore */
         }
@@ -462,7 +462,8 @@ async function startServer() {
         const following = Object.prototype.hasOwnProperty.call(LOOKUP_RELATIONS, handle)
           ? LOOKUP_RELATIONS[handle]
           : false;
-        setTimeout(() => sendJson(lookupJson(handle, following)), 60);
+        const delayMs = handle === 'focal_author' ? 1200 : 60;
+        setTimeout(() => sendJson(lookupJson(handle, following)), delayMs);
         return;
       }
 
@@ -1383,6 +1384,230 @@ async function navigate(page, url) {
     await waitFor(() => options.eval(`document.querySelectorAll('#blockedList .blocked-item').length === 0`), 5000, 'blocked list after clear');
     await waitFor(() => page.eval(`document.querySelectorAll('article[data-feed-sieve-state="collapsed"]').length === 0`), 5000, 'tweets unblocked after clear');
     pass('removing or clearing blocked examples immediately unblocks tweets across tabs');
+
+    /* -------------------------------------- x-web DOM + GraphQL + badge checks */
+
+    // Replace feed with X's new x-web DOM (ZERO data-testid attributes):
+    //   1) Timeline post matching spam keyword inside [role="article"][data-navigation-stop][data-href]
+    //   2) Focal post with nested reply <form><div data-composer="v1"> and nested quote inside [data-slot="embedded-tweet-frame"]
+    //   3) Promoted x-web post with svg[data-icon="icon-promoted-square-fill"]
+    //   4) Stripped future-DOM post (no data-testid, no x-web text classes) enriched via x-web GraphQL reply_to_results + full_text
+    await options.eval(`chrome.storage.local.set({
+      'feedSieve.settings.v1': { enabled: true, followLookupsEnabled: false, unknownFollowBehavior: 'show' },
+      'feedSieve.rules.v1': [
+        {
+          id: 'r-xweb-spam',
+          name: 'X-Web Spam',
+          enabled: true,
+          match: 'all',
+          conditions: [{ id: 'c1', type: 'fact', field: 'text', op: 'contains_normalized', value: 'xwebspam' }],
+          action: { type: 'hide', label: '' }
+        },
+        {
+          id: 'r-xweb-promoted',
+          name: 'X-Web Promoted',
+          enabled: true,
+          match: 'all',
+          conditions: [{ id: 'c2', type: 'fact', field: 'isPromoted', op: 'is_true' }],
+          action: { type: 'hide', label: '' }
+        },
+        {
+          id: 'r-xweb-gql-fallback',
+          name: 'X-Web GQL Fallback',
+          enabled: true,
+          match: 'all',
+          conditions: [
+            { id: 'c3', type: 'fact', field: 'isReply', op: 'is_true' },
+            { id: 'c4', type: 'fact', field: 'text', op: 'contains', value: 'graphql-recovered-token' }
+          ],
+          action: { type: 'collapse', label: 'Blocked via GraphQL fallback' }
+        }
+      ]
+    })`);
+
+    await page.eval(`(() => {
+      const feed = document.getElementById('timeline');
+      feed.innerHTML = \`
+        <div id="xweb-wrap-spam" role="article" tabindex="0" data-navigation-stop="" data-href="/xweb_spammer/status/990001"
+             aria-labelledby="xw1-promoted xw1-social xw1-author xw1-time xw1-text xw1-counts">
+          <article id="xweb-art-spam" class="flex flex-col gap-1" role="none">
+            <div data-post-avatar="true"><img alt="@xweb_spammer" src=""></div>
+            <div class="x-middot-group">
+              <div id="xw1-author"><a href="/xweb_spammer"><div dir="auto">Spammer</div></a><a href="/xweb_spammer"><span>@xweb_spammer</span></a>
+                <svg aria-label="Verified account"><use href="#icon-verified-premium-color"></use></svg>
+              </div>
+              <a id="xw1-time" href="/xweb_spammer/status/990001">1m</a>
+            </div>
+            <div class="whitespace-pre-wrap letterforms-chirp" dir="auto" lang="en"><span id="xw1-text">Check out X-Web Spam!</span></div>
+            <div id="xw1-counts" role="group">
+              <div data-engagement-action="reply"><button type="button"><svg><use href="#icon-reply"></use></svg></button></div>
+              <div data-engagement-action="retweet"><button type="button"><svg><use href="#icon-repost"></use></svg></button></div>
+              <div data-engagement-action="like"><button type="button"><svg><use href="#icon-heart"></use></svg></button></div>
+              <button data-engagement-action="share" type="button"><svg><use href="#icon-share-ios"></use></svg></button>
+            </div>
+          </article>
+        </div>
+
+        <article id="xweb-art-focal" class="flex flex-col gap-1">
+          <div data-post-avatar="true"><img alt="@focal_author" src=""></div>
+          <div data-anchor-to-hovered-child="">
+            <a href="/focal_author"><div dir="auto">Focal Author</div></a>
+            <a href="/focal_author"><span>@focal_author</span></a>
+          </div>
+          <div class="whitespace-pre-wrap letterforms-chirp" dir="auto" lang="en"><span>Normal focal post</span></div>
+          <div data-slot="embedded-tweet-frame" role="link" data-href="/quoted_user/status/990009">
+            <article id="xweb-art-nested-quote" role="none">
+              <div class="x-middot-group"><a href="/quoted_user"><span>@quoted_user</span></a></div>
+              <div class="whitespace-pre-wrap" dir="auto" lang="en">Quoted inner xwebspam text should not hide focal</div>
+            </article>
+          </div>
+          <a href="/focal_author/status/990002">10:00 AM</a>
+          <div role="group">
+            <div data-engagement-action="reply"><button type="button"><svg><use href="#icon-reply"></use></svg></button></div>
+            <div data-engagement-action="retweet"><button type="button"><svg><use href="#icon-repost"></use></svg></button></div>
+            <div data-engagement-action="like"><button type="button"><svg><use href="#icon-heart"></use></svg></button></div>
+            <button data-engagement-action="share" type="button"><svg><use href="#icon-share-ios"></use></svg></button>
+          </div>
+          <form><div data-composer="v1"><a href="/viewer_me"><span>@viewer_me</span></a><div class="whitespace-pre-wrap" dir="auto">xwebspam composer draft</div></div></form>
+        </article>
+
+        <div id="xweb-wrap-ad" role="article" data-navigation-stop="" data-href="/brand_ad/status/990003">
+          <article id="xweb-art-ad" role="none">
+            <div class="x-middot-group"><a href="/brand_ad"><span>@brand_ad</span></a></div>
+            <svg data-icon="icon-promoted-square-fill"></svg>
+            <div class="whitespace-pre-wrap" dir="auto" lang="en">Buy our shiny widget</div>
+            <div role="group">
+              <button type="button"><svg><use href="#icon-reply"></use></svg></button>
+              <button type="button"><svg><use href="#icon-repost"></use></svg></button>
+              <button type="button"><svg><use href="#icon-heart"></use></svg></button>
+              <button type="button"><svg><use href="#icon-share-ios"></use></svg></button>
+            </div>
+          </article>
+        </div>
+
+        <div id="xweb-wrap-fallback" data-href="/stripped_user/status/990004">
+          <article id="xweb-art-fallback">
+            <a href="/stripped_user/status/990004">Now</a>
+            <div role="group"><button type="button">R</button><button type="button">T</button><button type="button">L</button><button type="button">S</button></div>
+          </article>
+        </div>
+      \`;
+      // Simulate an x-web GraphQL response delivering reply_to_results + full_text for stripped post 990004
+      window.postMessage({
+        source: 'feed-sieve',
+        type: 'tweets',
+        tweets: {
+          '990004': {
+            text: 'This is a graphql-recovered-token reply',
+            replyToId: '990002',
+            authorHandle: 'stripped_user'
+          }
+        }
+      }, location.origin);
+    })()`);
+
+    await waitFor(() => page.eval(`
+      document.getElementById('xweb-art-spam').getAttribute('data-feed-sieve-state') === 'hidden' &&
+      getComputedStyle(document.getElementById('xweb-wrap-spam')).display === 'none' &&
+      document.getElementById('xweb-art-ad').getAttribute('data-feed-sieve-state') === 'hidden' &&
+      document.getElementById('xweb-art-fallback').getAttribute('data-feed-sieve-state') === 'collapsed' &&
+      !document.getElementById('xweb-art-focal').getAttribute('data-feed-sieve-state') &&
+      !document.getElementById('xweb-art-nested-quote').getAttribute('data-feed-sieve-state')
+    `), 8000, 'x-web DOM extraction, wrapper hiding, quote/composer isolation, and GraphQL fallback');
+
+    const xwebCheck = await page.eval(`(() => ({
+      testIdsOnFeed: document.getElementById('timeline').querySelectorAll('[data-testid]').length,
+      blockButtons: document.getElementById('timeline').querySelectorAll('[data-feed-sieve-block]').length,
+      focalButtonInGroup: !!document.querySelector('#xweb-art-focal [role="group"] [data-feed-sieve-block]'),
+      nestedHasButton: !!document.querySelector('#xweb-art-nested-quote [data-feed-sieve-block]')
+    }))()`);
+    assert.equal(xwebCheck.testIdsOnFeed, 0, 'x-web fixture uses zero data-testid attributes');
+    assert.equal(xwebCheck.blockButtons, 4, 'block buttons injected on all 4 top-level x-web tweets');
+    assert.equal(xwebCheck.focalButtonInGroup, true, 'block button placed inside x-web engagement action bar');
+    assert.equal(xwebCheck.nestedHasButton, false, 'nested quote article does not receive a top-level block button');
+    pass('new x-web DOM (no data-testid), quote/composer isolation, wrapper hiding, and GraphQL fallback all work');
+
+    // Verify Chrome toolbar icon badge shows blocked/pending numbers for the X tab.
+    const xTabId = await sw.eval(`(async () => {
+      const tabs = await chrome.tabs.query({});
+      for (const tab of tabs) {
+        if (typeof tab.id !== 'number') continue;
+        try {
+          const stats = await chrome.tabs.sendMessage(tab.id, { type: 'feed-sieve:stats' });
+          if (stats && typeof stats.total === 'number') return tab.id;
+        } catch {}
+      }
+      return null;
+    })()`);
+    assert.ok(typeof xTabId === 'number', 'found x.com tab id for badge verification');
+
+    const badgeBlocked = await waitFor(async () => {
+      const b = await sw.eval(`(async () => ({
+        text: await chrome.action.getBadgeText({ tabId: ${xTabId} }),
+        title: await chrome.action.getTitle({ tabId: ${xTabId} })
+      }))()`);
+      return b.text === '3/0' ? b : null;
+    }, 6000, 'action badge showing 3/0 (3 blocked, 0 pending)');
+    assert.equal(badgeBlocked.text, '3/0');
+    assert.match(badgeBlocked.title, /3 blocked, 0 pending/);
+
+    // Verify pending count appears on badge when an unknown-author follow lookup is waiting.
+    await options.eval(`chrome.storage.local.set({
+      'feedSieve.settings.v1': { enabled: true, followLookupsEnabled: true, unknownFollowBehavior: 'show' },
+      'feedSieve.rules.v1': [
+        {
+          id: 'r-xweb-spam',
+          name: 'X-Web Spam',
+          enabled: true,
+          match: 'all',
+          conditions: [{ id: 'c1', type: 'fact', field: 'text', op: 'contains_normalized', value: 'xwebspam' }],
+          action: { type: 'hide', label: '' }
+        },
+        {
+          id: 'r-xweb-follow-wait',
+          name: 'Needs follow',
+          enabled: true,
+          match: 'all',
+          conditions: [
+            { id: 'c5', type: 'fact', field: 'authorFollowed', op: 'is_false' },
+            { id: 'c6', type: 'fact', field: 'text', op: 'contains', value: 'Normal focal post' }
+          ],
+          action: { type: 'hide', label: '' }
+        }
+      ]
+    })`);
+    const badgePending = await waitFor(async () => {
+      const b = await sw.eval(`(async () => ({
+        text: await chrome.action.getBadgeText({ tabId: ${xTabId} }),
+        title: await chrome.action.getTitle({ tabId: ${xTabId} })
+      }))()`);
+      return b.text === '1/1' ? b : null;
+    }, 6000, 'action badge showing 1/1 (1 blocked, 1 pending)', 50);
+    assert.equal(badgePending.text, '1/1');
+    assert.match(badgePending.title, /1 blocked, 1 pending/);
+
+    const badgeSettled = await waitFor(async () => {
+      const b = await sw.eval(`(async () => ({
+        text: await chrome.action.getBadgeText({ tabId: ${xTabId} }),
+        title: await chrome.action.getTitle({ tabId: ${xTabId} })
+      }))()`);
+      return b.text === '2/0' ? b : null;
+    }, 8000, 'action badge transitioning from 1/1 to 2/0 once lookup finishes');
+    assert.equal(badgeSettled.text, '2/0');
+    assert.match(badgeSettled.title, /2 blocked, 0 pending/);
+
+    // Verify badge shows OFF when blocking is turned off.
+    await options.eval(`chrome.storage.local.set({ 'feedSieve.settings.v1': { enabled: false, followLookupsEnabled: false, unknownFollowBehavior: 'show' } })`);
+    const badgeOff = await waitFor(async () => {
+      const b = await sw.eval(`(async () => ({
+        text: await chrome.action.getBadgeText({ tabId: ${xTabId} }),
+        title: await chrome.action.getTitle({ tabId: ${xTabId} })
+      }))()`);
+      return b.text === 'OFF' ? b : null;
+    }, 6000, 'action badge showing OFF when disabled');
+    assert.equal(badgeOff.text, 'OFF');
+    assert.match(badgeOff.title, /Off/);
+    pass('toolbar icon badge displays blocked/pending counts (3/0, 1/1) and OFF state');
 
     /* --------------------------------------------------------------- page errors */
 
