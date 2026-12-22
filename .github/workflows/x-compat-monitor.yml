@@ -9,10 +9,10 @@ on:
       model:
         description: 'DeepSeek model for pi agent'
         type: choice
-        default: deepseek-v4-pro
+        default: deepseek-flash
         options:
-          - deepseek-v4-pro
           - deepseek-flash
+          - deepseek-v4-pro
       force_agent:
         description: 'Run pi agent even if no drift or matching PR already exists (for testing)'
         type: boolean
@@ -155,7 +155,7 @@ jobs:
         id: agent
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          PI_MODEL: ${{ inputs.model || vars.DEEPSEEK_MODEL || 'deepseek-v4-pro' }}
+          PI_MODEL: ${{ inputs.model || vars.DEEPSEEK_MODEL || 'deepseek-flash' }}
         run: |
           git checkout -B auto/x-compat-fix
           cat <<'EOF' > /tmp/pi-fix-prompt.txt
@@ -233,7 +233,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FINGERPRINT: ${{ steps.compat.outputs.fingerprint }}
           BASE_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
-          PI_MODEL: ${{ inputs.model || vars.DEEPSEEK_MODEL || 'deepseek-v4-pro' }}
+          PI_MODEL: ${{ inputs.model || vars.DEEPSEEK_MODEL || 'deepseek-flash' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

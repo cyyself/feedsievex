@@ -345,19 +345,12 @@ async function checkLiveBundles(constants, fallbackScriptUrls = []) {
         severity: 'high',
         message: 'Could not extract UserByScreenName persisted queryId from live x-web bundles using interceptor.js patterns.'
       });
-    } else if (
-      details.liveUserByScreenName.mode === 'x-web' &&
-      constants.xwebQueryId &&
-      details.liveUserByScreenName.queryId !== constants.xwebQueryId
-    ) {
-      findings.push({
-        id: 'xweb-userbyscreenname-qid-changed',
-        severity: 'medium',
-        message: `Live x-web UserByScreenName queryId changed: ${constants.xwebQueryId} -> ${details.liveUserByScreenName.queryId}`,
-        expected: constants.xwebQueryId,
-        actual: details.liveUserByScreenName.queryId,
-        snippet: userByScreenNameSnippet
-      });
+    } else if (details.liveUserByScreenName.mode === 'x-web') {
+      // Routine queryId rotation is handled dynamically at runtime by
+      // interceptor.js (live traffic + bundle scanning), so log it as info
+      // instead of triggering an automated LLM PR on every X deploy.
+      details.xwebFallbackQidMatches =
+        !constants.xwebQueryId || details.liveUserByScreenName.queryId === constants.xwebQueryId;
     }
 
     if (liveBearers.size > 0) {
