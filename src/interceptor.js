@@ -31,8 +31,8 @@
   const BEARER_FALLBACK =
     'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
 
-  // Live x-web Relay persisted query fallback (2026-12-21).
-  const XWEB_QUERY_ID = 'GKel4CWaF_QgTXfO5guBEA';
+  // Live x-web Relay persisted query fallback (2026-12-22).
+  const XWEB_QUERY_ID = 'gFItwaarqCVk6mXBeVywRA';
   const XWEB_FALLBACK_VARIABLES = {
     screenName: '',
     withIdentity: false,
