@@ -65,7 +65,7 @@ node scripts/check-x-compat.mjs
 
 最近一次本地运行：**17 个单元测试**、**42 项 E2E 检查**及线上 X 兼容性检测全部通过（Chrome for Testing 159 / macOS 27，Apple FM 可用）。
 
-仓库内置每小时运行一次的 GitHub Actions 工作流（`.github/workflows/x-compat-monitor.yml`），监测线上 X 前端资源与 DOM 变化；检测到变更时自动调用 `pi` 搭配 DeepSeek 修复并提交通过验证的 PR。请在仓库 **Settings → Secrets and variables → Actions** 中添加 `DEEPSEEK_API_KEY`，并在 **Settings → Actions → General** 中开启 **Allow GitHub Actions to create and approve pull requests**。
+仓库内置每日运行一次的 GitHub Actions 工作流（`.github/workflows/x-compat-monitor.yml`），监测线上 X 前端资源与 DOM 变化；检测到变更时自动调用 `pi` 搭配 DeepSeek 修复并提交通过验证的 PR。请在仓库 **Settings → Secrets and variables → Actions** 中添加 `DEEPSEEK_API_KEY`，并在 **Settings → Actions → General** 中开启 **Allow GitHub Actions to create and approve pull requests**。
 
 ## 隐私与限制
 

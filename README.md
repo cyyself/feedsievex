@@ -65,7 +65,7 @@ node scripts/check-x-compat.mjs
 
 Latest local run: **17 unit tests**, **42 E2E checks**, and live X compatibility check passed (Chrome for Testing 159 / macOS 27, Apple FM available).
 
-Hourly GitHub Actions workflow (`.github/workflows/x-compat-monitor.yml`) checks live X bundles and DOM. When drift is detected, it runs `pi` with DeepSeek to open a verified fix PR. Configure `DEEPSEEK_API_KEY` in repository **Settings → Secrets and variables → Actions** and enable **Allow GitHub Actions to create and approve pull requests** in **Settings → Actions → General**.
+Daily GitHub Actions workflow (`.github/workflows/x-compat-monitor.yml`) checks live X bundles and DOM. When drift is detected, it runs `pi` with DeepSeek to open a verified fix PR. Configure `DEEPSEEK_API_KEY` in repository **Settings → Secrets and variables → Actions** and enable **Allow GitHub Actions to create and approve pull requests** in **Settings → Actions → General**.
 
 ## Privacy & limitations
 
