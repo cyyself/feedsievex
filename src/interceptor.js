@@ -31,7 +31,7 @@
   const BEARER_FALLBACK =
     'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
 
-  // Live x-web Relay persisted query fallback (2026-12-22).
+  // Live x-web Relay persisted query fallback (verified 2026-12-30).
   const XWEB_QUERY_ID = 'gFItwaarqCVk6mXBeVywRA';
   const XWEB_FALLBACK_VARIABLES = {
     screenName: '',
@@ -959,12 +959,14 @@
   let bundleScanResult = null; // { queryId, mode }
 
   function extractUserLookupQid(text) {
-    // x-web Relay persisted query format:
+    // x-web Relay persisted query formats:
     //   params:{id:`<qid>`,metadata:{},name:`UserByScreenName`,operationKind:`query`,...}
+    //   {id:`<qid>`,name:`UserByScreenName`} (newer direct descriptor)
     const xwebPatterns = [
       /params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`][\s\S]{0,160}?name\s*:\s*["'`]UserByScreenName["'`]/,
-      /id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]\s*,\s*metadata\s*:\s*\{[^}]*\}\s*,\s*name\s*:\s*["'`]UserByScreenName["'`]/,
-      /name\s*:\s*["'`]UserByScreenName["'`][\s\S]{0,160}?params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/
+      /id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`](?:\s*,\s*metadata\s*:\s*\{[^}]*\})?\s*,\s*name\s*:\s*["'`]UserByScreenName["'`]/,
+      /name\s*:\s*["'`]UserByScreenName["'`][\s\S]{0,160}?params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/,
+      /name\s*:\s*["'`]UserByScreenName["'`]\s*,\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/
     ];
     for (const pattern of xwebPatterns) {
       const match = pattern.exec(text);
@@ -1065,6 +1067,7 @@
 
       const seen = new Set();
       const queue = initial.slice(0, 20);
+      let weakResult = null;
       let scanned = 0;
       while (queue.length && scanned < 80) {
         const batch = queue.splice(0, 4);
@@ -1083,13 +1086,19 @@
             if (b) bearer = b;
           }
           const found = extractUserLookupQid(item.text);
-          if (found) return found;
+          if (found) {
+            // Prefer the full profile query, which selects relationship_perspectives.
+            // Lightweight operation-name clones (e.g. delegate-groups member lookup)
+            // lack relationship data and cannot serve follow-status lookups.
+            if (found.mode !== 'x-web' || item.text.includes('relationship_perspectives')) return found;
+            if (!weakResult) weakResult = found;
+          }
           for (const ref of extractChunkRefs(item.text, item.url)) {
             if (!seen.has(ref) && queue.length < 220) queue.push(ref);
           }
         }
       }
-      return null;
+      return weakResult;
     })()
       .then((result) => {
         bundleScanResult = result;

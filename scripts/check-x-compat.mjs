@@ -224,11 +224,11 @@ async function checkLiveBundles(constants, fallbackScriptUrls = []) {
   const queue = (isXweb ? xwebUrls : rwebUrls).slice();
   const bundleTexts = new Map();
 
-  // Crawl up to 3 hops / 240 JS assets (enough to cover startup + post/timeline chunks)
-  const MAX_FILES = 240;
-  for (let hop = 0; hop < 3 && queue.length > 0 && seen.size < MAX_FILES; hop += 1) {
+  // Crawl up to 6 hops / 600 JS assets (covers startup + route/query chunks)
+  const MAX_FILES = 600;
+  for (let hop = 0; hop < 6 && queue.length > 0 && seen.size < MAX_FILES; hop += 1) {
     const batch = [];
-    while (queue.length > 0 && batch.length < 120 && seen.size + batch.length < MAX_FILES) {
+    while (queue.length > 0 && batch.length < 120 && seen.size < MAX_FILES) {
       const next = queue.shift();
       if (!seen.has(next)) {
         seen.add(next);
@@ -263,8 +263,9 @@ async function checkLiveBundles(constants, fallbackScriptUrls = []) {
   // Exact UserByScreenName extraction patterns mirroring src/interceptor.js
   const xwebQidPatterns = [
     /params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`][\s\S]{0,160}?name\s*:\s*["'`]UserByScreenName["'`]/,
-    /id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]\s*,\s*metadata\s*:\s*\{[^}]*\}\s*,\s*name\s*:\s*["'`]UserByScreenName["'`]/,
-    /name\s*:\s*["'`]UserByScreenName["'`][\s\S]{0,160}?params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/
+    /id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`](?:\s*,\s*metadata\s*:\s*\{[^}]*\})?\s*,\s*name\s*:\s*["'`]UserByScreenName["'`]/,
+    /name\s*:\s*["'`]UserByScreenName["'`][\s\S]{0,160}?params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/,
+    /name\s*:\s*["'`]UserByScreenName["'`]\s*,\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/
   ];
   const legacyQidPatterns = [
     /queryId\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`][^}]{0,400}?operationName\s*:\s*["'`]UserByScreenName["'`]/,
@@ -296,26 +297,37 @@ async function checkLiveBundles(constants, fallbackScriptUrls = []) {
 
   const liveBearers = new Set();
   let userByScreenNameSnippet = '';
+  let weakUserByScreenName = null;
 
   for (const [url, text] of bundleTexts) {
     const file = url.split('/').pop();
     if (!details.liveUserByScreenName) {
+      let candidate = null;
       for (const re of xwebQidPatterns) {
         const m = re.exec(text);
         if (m) {
-          details.liveUserByScreenName = { mode: 'x-web', queryId: m[1], file };
+          candidate = { mode: 'x-web', queryId: m[1], file };
           const idx = m.index;
           userByScreenNameSnippet = text.slice(Math.max(0, idx - 80), idx + 360);
           break;
         }
       }
-      if (!details.liveUserByScreenName) {
+      if (!candidate) {
         for (const re of legacyQidPatterns) {
           const m = re.exec(text);
           if (m) {
-            details.liveUserByScreenName = { mode: 'legacy', queryId: m[1], file };
+            candidate = { mode: 'legacy', queryId: m[1], file };
             break;
           }
+        }
+      }
+      if (candidate) {
+        // Prefer the full profile query that selects relationship_perspectives;
+        // lightweight operation-name clones lack the follow fields we need.
+        if (candidate.mode !== 'x-web' || text.includes('relationship_perspectives')) {
+          details.liveUserByScreenName = candidate;
+        } else if (!weakUserByScreenName) {
+          weakUserByScreenName = candidate;
         }
       }
     }
@@ -335,6 +347,9 @@ async function checkLiveBundles(constants, fallbackScriptUrls = []) {
     for (const k of requiredDomHooks) {
       if (!details.domHooks[k] && text.includes(k)) details.domHooks[k] = true;
     }
+  }
+  if (!details.liveUserByScreenName && weakUserByScreenName) {
+    details.liveUserByScreenName = weakUserByScreenName;
   }
 
   // Evaluate findings

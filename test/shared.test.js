@@ -959,6 +959,7 @@ test('x-web UserByScreenName persisted queryId fallback and extraction patterns 
   // frequently and is discovered dynamically from live bundles at runtime.
   const qid = src.match(/const\s+XWEB_QUERY_ID\s*=\s*['"`]([A-Za-z0-9_-]{8,})['"`]/);
   assert.ok(qid, 'XWEB_QUERY_ID constant must be present and well-formed');
+  assert.equal(qid[1], 'gFItwaarqCVk6mXBeVywRA', 'full profile query fallback must be preserved');
 
   // Synthetic startup-bundle Relay shape (no real user data):
   const snippet =
@@ -969,12 +970,31 @@ test('x-web UserByScreenName persisted queryId fallback and extraction patterns 
 
   const xwebPatterns = [
     /params\s*:\s*\{\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`][\s\S]{0,160}?name\s*:\s*["'`]UserByScreenName["'`]/,
-    /id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]\s*,\s*metadata\s*:\s*\{[^}]*\}\s*,\s*name\s*:\s*["'`]UserByScreenName["'`]/
+    /id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`](?:\s*,\s*metadata\s*:\s*\{[^}]*\})?\s*,\s*name\s*:\s*["'`]UserByScreenName["'`]/,
+    /name\s*:\s*["'`]UserByScreenName["'`]\s*,\s*id\s*:\s*["'`]([A-Za-z0-9_-]{10,})["'`]/
   ];
-  for (const pattern of xwebPatterns) {
+  for (const pattern of xwebPatterns.slice(0, 2)) {
     const match = pattern.exec(snippet);
     assert.ok(match, 'x-web extraction pattern must still match the Relay bundle shape');
     assert.equal(match[1], 'AbCdEfGhIjKlMnOpQrStUv');
   }
+
+  // Synthetic newer x-web descriptor shape: {id:`...`,name:`UserByScreenName`}
+  const directSnippet =
+    "en={id:`ZyXwVuTsRqPoNmLkJiHgFe`,name:`UserByScreenName`}," +
+    "tn={id:`i2EKR2188nR4j0xHIkhoiw`,name:`SomeOtherQuery`}";
+  const directMatch = xwebPatterns[1].exec(directSnippet);
+  assert.ok(directMatch, 'x-web extraction pattern must match the direct descriptor shape');
+  assert.equal(directMatch[1], 'ZyXwVuTsRqPoNmLkJiHgFe');
+
+  const reversedSnippet = "{name:`UserByScreenName`,id:`ReVrSeDqId1234567890`}";
+  const reversedMatch = xwebPatterns[2].exec(reversedSnippet);
+  assert.ok(reversedMatch, 'x-web extraction pattern must match the reversed descriptor shape');
+  assert.equal(reversedMatch[1], 'ReVrSeDqId1234567890');
+
+  // The monitor must mirror the same extraction patterns as the interceptor.
+  const monitorSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'check-x-compat.mjs'), 'utf8');
+  assert.ok(monitorSrc.includes('(?:\\s*,\\s*metadata\\s*:\\s*\\{[^}]*\\})?'), 'monitor supports optional metadata in direct descriptors');
+  assert.ok(monitorSrc.includes('/name\\s*:\\s*["\'`]UserByScreenName["\'`]\\s*,\\s*id'), 'monitor supports reversed descriptor order');
 });
 
